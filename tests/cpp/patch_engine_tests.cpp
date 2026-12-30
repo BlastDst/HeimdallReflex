@@ -72,7 +72,7 @@ int main(int argc, char** argv) {
         assert(memory.dcb == originalDcb);
         memory.arena = plan.data;
         PatchTransaction transaction(memory);
-        for (const auto& edit : plan.edits) transaction.stage(edit.address, edit.replacement);
+        for (const auto& edit : plan.edits) transaction.stage(edit);
         transaction.commit();
         assert(PatchTransaction::inspect(memory, plan.edits) == PatchState::Applied);
         transaction.rollback(); transaction.rollback();

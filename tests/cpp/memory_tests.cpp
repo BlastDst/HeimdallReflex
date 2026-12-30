@@ -128,4 +128,23 @@ int main() {
     assert(txMemory.writes == writes);
     std::cout << "PASS commit, deduplication, idempotent rollback, partial write restoration,\n"
                  "     failed restoration retains snapshot, stale preimage writes zero bytes\n";
+
+    Memory preparedMemory;
+    preparedMemory.seed<std::uint64_t>(0x300, 0);
+    PatchTransaction plan(preparedMemory);
+    plan.stageValue<std::uint64_t>(0x300, 0x12345678);
+    const auto prepared = plan.snapshot().front();
+    preparedMemory.seed<std::uint64_t>(0x300, 0xabcdef); // Game occupies the slot after prepare.
+    PatchTransaction staged(preparedMemory);
+    staged.stage(prepared); staged.stage(prepared);
+    assert(staged.size() == 1 && staged.snapshot().front().original == prepared.original);
+    assert(PatchTransaction::inspect(preparedMemory, staged.snapshot()) == PatchState::Conflict);
+    mustThrow([&] { staged.commit(); });
+    assert(!staged.active() && preparedMemory.writes == 0);
+    assert(load<std::uint64_t>(preparedMemory, 0x300) == 0xabcdef);
+    bool overlapRejected = false;
+    auto overlapping = prepared; ++overlapping.address;
+    try { staged.stage(overlapping); } catch (const std::logic_error&) { overlapRejected = true; }
+    assert(overlapRejected);
+    std::cout << "PASS prepared edits preserve authoritative original bytes and reject overlap/stolen slot with zero writes\n";
 }

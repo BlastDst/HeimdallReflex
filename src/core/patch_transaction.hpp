@@ -22,6 +22,7 @@ public:
     PatchTransaction& operator=(const PatchTransaction&) = delete;
 
     void stage(Address address, std::span<const std::byte> replacement);
+    void stage(PatchEdit prepared);
     template<class T> void stageValue(Address address, const T& replacement) {
         stage(address, std::as_bytes(std::span(&replacement, 1)));
     }

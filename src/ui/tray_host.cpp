@@ -10,7 +10,7 @@
 namespace heimdall {
 namespace {
 constexpr UINT trayMessage = WM_APP + 1, wakeMessage = WM_APP + 2;
-constexpr UINT_PTR pollTimer = 1, clickTimer = 2, dismissTimer = 3;
+constexpr UINT_PTR pollTimer = 1, clickTimer = 2, dismissTimer = 3, contextTimer = 4;
 constexpr wchar_t className[] = L"HeimdallReflex_TrayHost";
 void check(HRESULT result, const char* operation) {
     if (FAILED(result)) throw std::runtime_error(std::string(operation) + ": " + std::to_string(result));
@@ -83,7 +83,10 @@ void TrayHost::refresh(bool recreate) {
             if (!Shell_NotifyIconW(NIM_SETVERSION, &icon_)) throw win32Error("Shell_NotifyIconW(version)");
         }
     }
-    InvalidateRect(window_, nullptr, FALSE);
+    if (state != lastPanelState_) {
+        lastPanelState_ = state;
+        if (IsWindowVisible(window_)) InvalidateRect(window_, nullptr, FALSE);
+    }
 }
 
 void TrayHost::show() {
@@ -115,8 +118,10 @@ void TrayHost::show() {
     if (iconRect.bottom <= info.rcWork.top) y = info.rcWork.top + margin;
     if (iconRect.right <= info.rcWork.left) x = info.rcWork.left + margin;
     if (iconRect.left >= info.rcWork.right) x = info.rcWork.right - width - margin;
-    x = std::clamp(x, static_cast<int>(info.rcWork.left + margin), static_cast<int>(info.rcWork.right - width - margin));
-    y = std::clamp(y, static_cast<int>(info.rcWork.top + margin), static_cast<int>(info.rcWork.bottom - height - margin));
+    const auto left = static_cast<int>(info.rcWork.left + margin);
+    const auto top = static_cast<int>(info.rcWork.top + margin);
+    x = std::clamp(x, left, std::max(left, static_cast<int>(info.rcWork.right - width - margin)));
+    y = std::clamp(y, top, std::max(top, static_cast<int>(info.rcWork.bottom - height - margin)));
     if (!SetWindowPos(window_, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW))
         throw win32Error("SetWindowPos(flyout)");
     updateWindowRegion();
@@ -176,7 +181,15 @@ void TrayHost::action(FlyoutAction value) {
     refresh();
 }
 
+bool TrayHost::acceptsMenuMessage() const {
+    // Use the queued event's timestamp: a companion callback can be processed
+    // only after the modal popup closes, even if it was posted much earlier.
+    return !menuOpen_ && (!menuClosedAt_ || static_cast<LONG>(
+        static_cast<DWORD>(GetMessageTime()) - menuClosedAt_) > 50);
+}
+
 void TrayHost::menu() {
+    if (!acceptsMenuMessage()) return;
     const auto popup = CreatePopupMenu();
     if (!popup) throw win32Error("CreatePopupMenu");
     const auto& state = controller_.state();
@@ -192,8 +205,11 @@ void TrayHost::menu() {
     AppendMenuW(popup, MF_STRING, 6, L"退出并恢复原判定");
     POINT cursor{}; GetCursorPos(&cursor);
     SetForegroundWindow(window_);
+    menuOpen_ = true;
     const auto selected = TrackPopupMenu(popup, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
         cursor.x, cursor.y, 0, window_, nullptr);
+    menuOpen_ = false;
+    menuClosedAt_ = GetTickCount();
     DestroyMenu(popup); PostMessageW(window_, WM_NULL, 0, 0);
     switch (selected) {
     case 1: action(FlyoutAction::ToggleEnabled); break;
@@ -218,10 +234,15 @@ LRESULT TrayHost::message(UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_PAINT: paint(); return 0;
     case WM_ERASEBKGND: return 1;
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
-    case WM_DPICHANGED:
+    case WM_DPICHANGED: {
+        const auto* suggested = reinterpret_cast<const RECT*>(lParam);
+        if (!SetWindowPos(window_, nullptr, suggested->left, suggested->top,
+            MulDiv(312, LOWORD(wParam), 96), MulDiv(376, HIWORD(wParam), 96),
+            SWP_NOZORDER | SWP_NOACTIVATE)) throw win32Error("SetWindowPos(DPI)");
         target_.Reset();
         updateWindowRegion();
         return 0;
+    }
     case WM_LBUTTONUP: {
         const auto scale = windowDpi(window_) / 96.0f;
         action(FlyoutPanel::actionAt(D2D1::Point2F(GET_X_LPARAM(lParam) / scale, GET_Y_LPARAM(lParam) / scale),
@@ -241,11 +262,16 @@ LRESULT TrayHost::message(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_LBUTTONDBLCLK:
             KillTimer(window_, clickTimer); doubleClickUp_ = true; action(FlyoutAction::ToggleEnabled); break;
         case WM_CONTEXTMENU:
-        case WM_RBUTTONUP: menu(); break;
+            KillTimer(window_, contextTimer); menu(); break;
+        case WM_RBUTTONUP:
+            if (acceptsMenuMessage() && !SetTimer(window_, contextTimer, 50, nullptr))
+                throw win32Error("SetTimer(context)");
+            break;
         }
         return 0;
     case WM_TIMER:
         if (wParam == clickTimer) { KillTimer(window_, clickTimer); show(); }
+        else if (wParam == contextTimer) { KillTimer(window_, contextTimer); menu(); }
         else if (wParam == pollTimer) {
             if (quitting_) stop(); else { controller_.poll(); refresh(); }
         } else if (wParam == dismissTimer && IsWindowVisible(window_)) {

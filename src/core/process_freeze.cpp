@@ -1,4 +1,5 @@
 #include "process_freeze.hpp"
+#include "win32_error.hpp"
 #include <stdexcept>
 #include <string>
 
@@ -23,22 +24,27 @@ ProcessFreeze::ProcessFreeze(HANDLE process) {
     }
     using Suspend = LONG (NTAPI*)(HANDLE);
     const auto suspend = reinterpret_cast<Suspend>(GetProcAddress(ntdll, "NtSuspendProcess"));
-    if (!suspend) throw std::runtime_error("ntdll does not export NtSuspendProcess");
+    resume_ = reinterpret_cast<Resume>(GetProcAddress(ntdll, "NtResumeProcess"));
+    if (!suspend || !resume_) throw std::runtime_error("ntdll does not export NtSuspendProcess/NtResumeProcess");
     const auto status = suspend(process);
     if (status < 0) throw std::runtime_error("NtSuspendProcess: " + std::to_string(status));
     suspendedProcess_ = process;
 }
 
 ProcessFreeze::~ProcessFreeze() noexcept {
+    if (state_) CloseHandle(state_);
+    if (suspendedProcess_) resume_(suspendedProcess_);
+}
+
+void ProcessFreeze::release() {
     if (state_) {
-        CloseHandle(state_);
-        return;
+        if (!CloseHandle(state_)) throw win32Error("Close process state object");
+        state_ = nullptr;
     }
     if (suspendedProcess_) {
-        using Resume = LONG (NTAPI*)(HANDLE);
-        const auto resume = reinterpret_cast<Resume>(
-            GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtResumeProcess"));
-        if (resume) resume(suspendedProcess_);
+        const auto status = resume_(suspendedProcess_);
+        if (status < 0) throw std::runtime_error("NtResumeProcess: " + std::to_string(status));
+        suspendedProcess_ = nullptr;
     }
 }
 

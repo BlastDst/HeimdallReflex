@@ -18,6 +18,7 @@ private:
     void show();
     void updateWindowRegion();
     void menu();
+    bool acceptsMenuMessage() const;
     void action(FlyoutAction action);
     void paint();
     void stop();
@@ -30,6 +31,9 @@ private:
     bool iconAdded_ = false;
     bool hasSystemRoundedCorners_ = false;
     bool doubleClickUp_ = false;
+    bool menuOpen_ = false;
+    DWORD menuClosedAt_ = 0;
+    UiStateSnapshot lastPanelState_;
     ConnectionState iconState_ = ConnectionState::WaitingForGame;
     std::wstring lastTip_;
     Microsoft::WRL::ComPtr<ID2D1Factory> d2d_;

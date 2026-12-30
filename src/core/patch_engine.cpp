@@ -30,6 +30,16 @@ private:
     Address base_;
 };
 
+std::uint64_t playerHandle(const IMemoryAccessor& memory, const HeroState& hero) {
+    const auto object = load<Address>(memory, hero.creature + 8);
+    const auto flags = load<std::uint32_t>(memory, object + 0x1e8);
+    if (!(flags & (1u << 25)) || (load<std::uint32_t>(memory, object + 0x1ec) & (1u << 18)))
+        throw std::runtime_error("Player does not use the supported native creature handle");
+    return (load<std::uint16_t>(memory, object + 0x1de) << 18) |
+           (load<std::uint16_t>(memory, object + 0x1dc) << 1) | 1 |
+           ((flags & (1u << 27)) ? 0x20000u : 0);
+}
+
 std::vector<Address> pointerList(const IMemoryAccessor& memory, Address header, std::uint32_t maximum) {
     const auto count = load<std::uint32_t>(memory, header + 8);
     if (count > maximum) throw memoryError("Unexpected DCB list length", header);
@@ -91,6 +101,7 @@ PreparedPatch PatchEngine::prepare(IMemoryAccessor& memory, Address imageBase, c
     if (branches.empty()) throw std::runtime_error("Hero has no perfect-parry branches");
     std::vector<Address> globalCopies;
     std::vector<PatchEdit> activations;
+    std::optional<std::uint64_t> handle;
     for (const auto branch : branches) {
         const auto target = load<Address>(memory, branch);
         const auto nativeExpression = load<Address>(memory, branch + 8);
@@ -179,14 +190,7 @@ PreparedPatch PatchEngine::prepare(IMemoryAccessor& memory, Address imageBase, c
         put(owner, 0x28, actionAddress);
         const auto ownerAddress = arena.append(owner);
         // cac160 calls 5e3290: the handle fields belong to object->+8.
-        const auto handleObject = load<Address>(memory, hero.creature + 8);
-        const auto flags = load<std::uint32_t>(memory, handleObject + 0x1e8);
-        if (!(flags & (1u << 25)) || (load<std::uint32_t>(memory, handleObject + 0x1ec) & (1u << 18)))
-            throw std::runtime_error("Player does not use the supported native creature handle");
-        const auto handle = static_cast<std::uint64_t>(
-            (load<std::uint16_t>(memory, handleObject + 0x1de) << 18) |
-            (load<std::uint16_t>(memory, handleObject + 0x1dc) << 1) | 1 |
-            ((flags & (1u << 27)) ? 0x20000u : 0));
+        handle = playerHandle(memory, hero);
         Address slot = 0;
         for (std::uint32_t i = 0; i < gowr::globalBlockSlotCount; ++i) {
             const auto entry = imageBase + gowr::globalBlockSlots + i * 16;
@@ -194,13 +198,23 @@ PreparedPatch PatchEngine::prepare(IMemoryAccessor& memory, Address imageBase, c
         }
         if (!slot) throw std::runtime_error("All 32 global block slots are occupied");
         // Publish owner first, handle last; rollback reverses that order.
-        transaction.stageValue(slot + 8, ownerAddress);
-        transaction.stageValue(slot, handle);
+        const auto bytes = [](std::uint64_t value) {
+            const auto raw = std::as_bytes(std::span(&value, 1));
+            return std::vector<std::byte>(raw.begin(), raw.end());
+        };
+        transaction.stage({slot + 8, bytes(0), bytes(ownerAddress)});
+        transaction.stage({slot, bytes(0), bytes(*handle)});
     }
     const auto edits = transaction.snapshot();
     std::vector<PatchEdit> result(edits.begin(), edits.end());
     result.insert(result.end(), activations.begin(), activations.end());
-    return {arenaBase, std::move(arena.data), std::move(result)};
+    return {arenaBase, std::move(arena.data), std::move(result), handle};
+}
+
+bool PatchEngine::matchesContext(const IMemoryAccessor& memory, Address imageBase,
+                                const HeroState& hero, const PreparedPatch& plan) {
+    return VersionGuard::findHero(memory, imageBase) == hero && VersionGuard::matchesHero(memory, hero) &&
+           (!plan.playerHandle || playerHandle(memory, hero) == *plan.playerHandle);
 }
 
 } // namespace heimdall

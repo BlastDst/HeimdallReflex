@@ -15,7 +15,9 @@ constexpr std::array<std::uint64_t, 2> patched{0xfedcba9876543210, 0x0123456789a
 std::array<std::uint64_t, 2> targetBytes = original;
 volatile LONG heartbeat = 0;
 bool hasStateObjects() {
-    return GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateProcessStateChange") != nullptr;
+    const auto ntdll = GetModuleHandleW(L"ntdll.dll");
+    return GetProcAddress(ntdll, "NtCreateProcessStateChange") &&
+           GetProcAddress(ntdll, "NtChangeProcessState");
 }
 void resumeSuspended(HANDLE process) {
     using Resume = LONG (NTAPI*)(HANDLE);
@@ -118,6 +120,7 @@ int childMain(int argc, wchar_t** argv) {
     ProcessFreeze freeze(memory.handle());
     recovered.rollback();
     if (PatchTransaction::inspect(memory, record->edits) != PatchState::Original) return 13;
+    freeze.release();
     journal.remove();
     return 0;
 }
@@ -158,11 +161,28 @@ int wmain(int argc, wchar_t** argv) {
             Sleep(60);
             assert(load<LONG>(memory, heartbeatAddress) > resumed);
         }
+        {
+            ProcessFreeze freeze(memory.handle());
+            const auto stopped = load<LONG>(memory, heartbeatAddress);
+            Sleep(60);
+            assert(load<LONG>(memory, heartbeatAddress) == stopped);
+            freeze.release();
+            freeze.release();
+            Sleep(60);
+            assert(load<LONG>(memory, heartbeatAddress) > stopped);
+        }
+        struct UnwindMarker {};
+        bool caughtMarker = false;
         try {
             ProcessFreeze freeze(memory.handle());
-            throw std::runtime_error("unwind test");
-        } catch (const std::runtime_error&) {
+            const auto stopped = load<LONG>(memory, heartbeatAddress);
+            Sleep(60);
+            assert(load<LONG>(memory, heartbeatAddress) == stopped);
+            throw UnwindMarker{};
+        } catch (const UnwindMarker&) {
+            caughtMarker = true;
         }
+        assert(caughtMarker);
         {
             const auto afterUnwind = load<LONG>(memory, heartbeatAddress);
             Sleep(60);
@@ -187,6 +207,8 @@ int wmain(int argc, wchar_t** argv) {
             assert(load<LONG>(memory, heartbeatAddress) > stopped);
             assert(memory.alive());
             assert(load<std::uint64_t>(memory, address) == patched[0]);
+            assert(load<std::uint64_t>(memory, address + 8) ==
+                (std::wstring_view(mode) == L"complete" ? patched[1] : original[1]));
             if (std::wstring_view(mode) == L"complete") {
                 Child reopened(L"--check " + args);
                 assert(reopened.result() == 0);
@@ -208,7 +230,7 @@ int wmain(int argc, wchar_t** argv) {
         std::cout << "PASS actual TerminateProcess: restart adopts enabled patch and saved mode,\n"
                      "     disable restores every original byte, partial commit recovers,\n"
                      "     wrong process creation time is rejected without modifying target\n";
-        std::cout << "PASS ProcessFreeze suspends and resumes heartbeat (normal scope and stack unwind)\n";
+        std::cout << "PASS ProcessFreeze heartbeat: destructor, explicit release and verified stack unwind\n";
         std::cout << (hasStateObjects()
             ? "PASS Win11 process-state branch: kernel auto-resumes target on owner kill\n"
             : "PASS Win10 NtSuspendProcess branch: target resumes after owner kill cleanup, rollback verified\n");

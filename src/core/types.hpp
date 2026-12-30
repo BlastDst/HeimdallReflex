@@ -28,6 +28,7 @@ struct UserConfig {
 };
 
 struct UiStateSnapshot {
+    bool operator==(const UiStateSnapshot&) const = default;
     ConnectionState conn = ConnectionState::WaitingForGame;
     ParryMode mode = ParryMode::AutoPerfectParry;
     bool enabled = false;

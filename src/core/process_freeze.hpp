@@ -11,10 +11,13 @@ class ProcessFreeze {
 public:
     explicit ProcessFreeze(HANDLE process);
     ~ProcessFreeze() noexcept;
+    void release();
     ProcessFreeze(const ProcessFreeze&) = delete;
     ProcessFreeze& operator=(const ProcessFreeze&) = delete;
     [[nodiscard]] bool usesStateObject() const { return state_ != nullptr; }
 private:
+    using Resume = LONG (NTAPI*)(HANDLE);
+    Resume resume_ = nullptr;
     HANDLE state_ = nullptr;
     HANDLE suspendedProcess_ = nullptr;
 };

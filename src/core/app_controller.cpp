@@ -115,10 +115,11 @@ bool AppController::disable() {
     if (!transaction_) return true;
     {
         ProcessFreeze freeze(memory_->handle());
-        if (!readersIdle(memory_->identity().pid, base_)) return false;
+        if (!readersIdle(memory_->identity().pid, base_)) { freeze.release(); return false; }
         if (PatchTransaction::inspect(*memory_, transaction_->snapshot()) == PatchState::Conflict)
             throw std::runtime_error("Patched fields changed; recovery snapshot retained");
         transaction_->rollback();
+        freeze.release();
     }
     journal_.remove();
     transaction_.reset();
@@ -129,33 +130,43 @@ bool AppController::enable() {
     memory_->enableWriting();
     const auto current = VersionGuard::findHero(*memory_, base_);
     if (!current || current != hero_ || !VersionGuard::matchesHero(*memory_, *current)) return false;
-    const auto arena = memory_->allocate(PatchEngine::arenaSize);
+    if (!unpublishedArena_) unpublishedArena_ = memory_->allocate(PatchEngine::arenaSize);
+    const auto arena = unpublishedArena_;
     const auto plan = PatchEngine::prepare(*memory_, base_, *hero_, config_.mode, config_.omniDirectional, arena);
     if (!memory_->write(arena, plan.data.data(), plan.data.size())) throw memoryError("Write unpublished patch data", arena);
     auto staged = std::make_unique<PatchTransaction>(*memory_);
-    for (const auto& edit : plan.edits) staged->stage(edit.address, edit.replacement);
+    for (const auto& edit : plan.edits) staged->stage(edit);
     // Flush the undo record before publishing any game-owned pointer or field.
     journal_.save({memory_->identity(), base_, hero_->dcb, config_.mode, config_.omniDirectional, plan.edits});
-    std::unique_ptr<PatchTransaction> committed;
-    {
+    try {
         ProcessFreeze freeze(memory_->handle());
         if (readersIdle(memory_->identity().pid, base_) &&
+            PatchEngine::matchesContext(*memory_, base_, *hero_, plan) &&
             PatchTransaction::inspect(*memory_, staged->snapshot()) == PatchState::Original) {
             staged->commit();
-            committed = std::move(staged);
+            unpublishedArena_ = 0; // Published objects live until the game exits.
         }
+        freeze.release();
+    } catch (...) {
+        // Freeze has already unwound. Keep the original error even if removing
+        // an unused record fails; an uncertain/partly applied patch keeps it.
+        if (!staged->active()) {
+            try { journal_.remove(); } catch (...) { }
+        } else unpublishedArena_ = 0;
+        throw;
     }
-    if (!committed) {
+    if (!staged->active()) {
         journal_.remove();
         return false;
     }
-    transaction_ = std::move(committed);
+    transaction_ = std::move(staged);
     return true;
 }
 
 void AppController::poll() {
     if (memory_ && !memory_->alive()) {
         transaction_.reset(); memory_.reset(); hero_.reset(); saved_.reset();
+        unpublishedArena_ = 0;
         requested_ = false; journal_.remove();
     }
     if (!memory_) {
@@ -199,7 +210,8 @@ void AppController::toggle() {
     poll();
 }
 void AppController::configure(UserConfig config) {
-    reconfigure_ = transaction_ && (config.mode != config_.mode || config.omniDirectional != config_.omniDirectional);
+    reconfigure_ = reconfigure_ || (transaction_ &&
+        (config.mode != config_.mode || config.omniDirectional != config_.omniDirectional));
     config_ = config; store_.save(config_); poll();
 }
 void AppController::requestStop() { requested_ = false; poll(); }

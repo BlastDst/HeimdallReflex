@@ -28,16 +28,20 @@ PatchTransaction::PatchTransaction(IMemoryAccessor& memory, std::vector<PatchEdi
 }
 
 void PatchTransaction::stage(Address address, std::span<const std::byte> replacement) {
+    stage({address, readBytes(memory_, address, replacement.size()), {replacement.begin(), replacement.end()}});
+}
+
+void PatchTransaction::stage(PatchEdit prepared) {
     if (active()) throw std::logic_error("Cannot stage a committed transaction");
     for (const auto& edit : edits_) {
-        if (address == edit.address && std::equal(replacement.begin(), replacement.end(),
-                                                edit.replacement.begin(), edit.replacement.end())) return;
-        if (address < edit.address + edit.original.size() && edit.address < address + replacement.size())
+        if (prepared.address == edit.address && prepared.original == edit.original &&
+            prepared.replacement == edit.replacement) return;
+        if (prepared.address < edit.address + edit.original.size() &&
+            edit.address < prepared.address + prepared.replacement.size())
             throw std::logic_error("Overlapping patch fields");
     }
-    auto original = readBytes(memory_, address, replacement.size());
-    if (std::equal(original.begin(), original.end(), replacement.begin(), replacement.end())) return;
-    edits_.push_back({address, std::move(original), {replacement.begin(), replacement.end()}});
+    if (prepared.original == prepared.replacement) return;
+    edits_.push_back(std::move(prepared));
 }
 
 void PatchTransaction::commit() {

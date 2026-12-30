@@ -18,6 +18,7 @@ public:
     [[nodiscard]] const UiStateSnapshot& state() const { return state_; }
     [[nodiscard]] bool stopped() const { return !transaction_; }
 private:
+    friend struct AppControllerTests;
     void connection(ConnectionState state);
     bool disable();
     bool enable();
@@ -29,6 +30,7 @@ private:
     std::unique_ptr<ProcessMemory> memory_;
     std::optional<HeroState> hero_;
     Address base_ = 0;
+    Address unpublishedArena_ = 0;
     std::unique_ptr<PatchTransaction> transaction_;
     std::optional<RecoveryRecord> saved_;
     bool requested_ = false;
