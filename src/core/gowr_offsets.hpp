@@ -5,7 +5,7 @@
 
 namespace heimdall::gowr {
 
-inline constexpr Address imageBase = 0x140000000;
+inline constexpr Address imageBase = 0x140000000; // Preferred link address; runtime base may be relocated by ASLR.
 inline constexpr std::uint32_t imageSize = 0x69d6000;
 inline constexpr std::uint32_t timestamp = 0x6859ad47;
 inline constexpr Address player = 0x5b92430;

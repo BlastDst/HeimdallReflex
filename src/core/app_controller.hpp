@@ -4,6 +4,7 @@
 #include "recovery_journal.hpp"
 #include "version_guard.hpp"
 #include <memory>
+#include <set>
 
 namespace heimdall {
 
@@ -23,8 +24,11 @@ private:
     bool disable();
     bool enable();
     void recover();
+    void diagnostic(const std::string& line);
     ConfigStore store_;
     RecoveryJournal journal_;
+    std::filesystem::path logPath_;
+    std::set<std::string> diagnostics_;
     UserConfig config_;
     UiStateSnapshot state_;
     std::unique_ptr<ProcessMemory> memory_;
