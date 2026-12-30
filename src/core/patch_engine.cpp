@@ -30,23 +30,34 @@ private:
     Address base_;
 };
 
-std::uint64_t playerHandle(const IMemoryAccessor& memory, const HeroState& hero) {
+std::optional<std::uint64_t> playerHandle(const IMemoryAccessor& memory, const HeroState& hero) {
     const auto object = load<Address>(memory, hero.creature + 8);
     const auto flags = load<std::uint32_t>(memory, object + 0x1e8);
     if (!(flags & (1u << 25)) || (load<std::uint32_t>(memory, object + 0x1ec) & (1u << 18)))
-        throw std::runtime_error("Player does not use the supported native creature handle");
+        return std::nullopt;
     return (load<std::uint16_t>(memory, object + 0x1de) << 18) |
            (load<std::uint16_t>(memory, object + 0x1dc) << 1) | 1 |
            ((flags & (1u << 27)) ? 0x20000u : 0);
 }
 
-std::vector<Address> pointerList(const IMemoryAccessor& memory, Address header, std::uint32_t maximum) {
+struct PointerList {
+    Address pointer;
+    std::vector<Address> items;
+};
+
+PointerList pointerList(const IMemoryAccessor& memory, Address header, std::uint32_t maximum) {
     const auto count = load<std::uint32_t>(memory, header + 8);
     if (count > maximum) throw memoryError("Unexpected DCB list length", header);
     const auto list = load<Address>(memory, header);
     std::vector<Address> result(count);
     if (count && !memory.read(list, result.data(), count * sizeof(Address))) throw memoryError("Read DCB list", list);
-    return result;
+    return {list, std::move(result)};
+}
+
+template<class T> void stageExpected(PatchTransaction& transaction, Address field, T original, T replacement) {
+    const auto before = std::as_bytes(std::span(&original, 1));
+    const auto after = std::as_bytes(std::span(&replacement, 1));
+    transaction.stage({field, {before.begin(), before.end()}, {after.begin(), after.end()}});
 }
 
 std::vector<std::byte> expression(const IMemoryAccessor& memory, Address source, bool omni, bool dauntlessGate) {
@@ -93,7 +104,7 @@ PreparedPatch PatchEngine::prepare(IMemoryAccessor& memory, Address imageBase, c
     const std::array targets{move(1008), move(1009), move(1042), move(2431), move(2433), move(2456)};
     std::set<Address> branches;
     for (const auto index : {2422u, 2423u, 2449u, 2461u}) {
-        for (const auto branch : pointerList(memory, move(index), 256)) {
+        for (const auto branch : pointerList(memory, move(index), 256).items) {
             if (load<std::uint16_t>(memory, branch + 0x42) == 0x42 &&
                 std::ranges::find(targets, load<Address>(memory, branch)) != targets.end()) branches.insert(branch);
         }
@@ -111,7 +122,7 @@ PreparedPatch PatchEngine::prepare(IMemoryAccessor& memory, Address imageBase, c
         constexpr std::uint32_t fullWindow = 0x7bff0000; // half floats [0, 65504]
         // Active guard layers are selected before globals. Both modes must
         // widen these branches, otherwise a held shield wins with normal block.
-        transaction.stageValue(branch + 8, predicate);
+        stageExpected(transaction, branch + 8, nativeExpression, predicate);
         transaction.stageValue(branch + 0x18, fullWindow);
         if (mode == ParryMode::AutoPerfectParry) {
             auto copy = readBytes(memory, branch, 0x50);
@@ -142,32 +153,33 @@ PreparedPatch PatchEngine::prepare(IMemoryAccessor& memory, Address imageBase, c
         };
         activations.push_back({blockAddress + 0x10, bytes(before), bytes(after)});
         const auto templates = pointerList(memory, move(2449) + 0x20, 256);
-        if (templates.empty() || load<std::uint8_t>(memory, templates.front()) != 1)
+        if (templates.items.empty() || load<std::uint8_t>(memory, templates.items.front()) != 1)
             throw std::runtime_error("Native guard action container changed");
-        const auto nativeContainer = readBytes(memory, templates.front(), 0x48);
+        const auto nativeContainer = readBytes(memory, templates.items.front(), 0x48);
         for (const auto index : {2421u, 2424u, 2448u, 2450u, 2460u, 2463u}) {
-            auto actions = pointerList(memory, move(index) + 0x20, 256);
-            if (actions.empty()) throw std::runtime_error("Native guard raise has no actions");
-            const std::array children{actions.front(), blockAddress};
+            const auto field = move(index) + 0x20;
+            auto actions = pointerList(memory, field, 256);
+            if (actions.items.empty()) throw std::runtime_error("Native guard raise has no actions");
+            const std::array children{actions.items.front(), blockAddress};
             const auto childrenAddress = arena.append(std::as_bytes(std::span(children)));
             auto container = nativeContainer;
             put(container, 8, childrenAddress);
             put(container, 0x10, std::uint32_t(2));
             put(container, 0x30, Address(0)); // wrapper is unconditional
-            actions.front() = arena.append(container);
-            const auto actionList = arena.append(std::as_bytes(std::span(actions)));
-            transaction.stageValue(move(index) + 0x20, actionList);
+            actions.items.front() = arena.append(container);
+            const auto actionList = arena.append(std::as_bytes(std::span(actions.items)));
+            stageExpected(transaction, field, actions.pointer, actionList);
         }
     }
     if (mode == ParryMode::AutoPerfectParry) {
         auto globals = pointerList(memory, hero.dcb + gowr::globalBranches, gowr::globalBranchCount);
-        if (globals.size() != gowr::globalBranchCount) throw std::runtime_error("Global branch count changed");
+        if (globals.items.size() != gowr::globalBranchCount) throw std::runtime_error("Global branch count changed");
         // A native type-14 group adds children without publishing a pointer/count
         // pair. Keep the displaced original branch and every other global entry.
         constexpr std::size_t groupIndex = 626;
-        if (load<std::uint16_t>(memory, globals[groupIndex] + 0x42) != 0x42)
+        if (load<std::uint16_t>(memory, globals.items[groupIndex] + 0x42) != 0x42)
             throw std::runtime_error("Original global hit branch changed");
-        globalCopies.insert(globalCopies.begin(), globals[groupIndex]);
+        globalCopies.insert(globalCopies.begin(), globals.items[groupIndex]);
         const auto children = arena.append(std::as_bytes(std::span(globalCopies)));
         std::vector<std::byte> header(16);
         put(header, 0, children); put(header, 8, static_cast<std::uint32_t>(globalCopies.size()));
@@ -176,9 +188,9 @@ PreparedPatch PatchEngine::prepare(IMemoryAccessor& memory, Address imageBase, c
         put(group, 0x18, std::uint32_t(0x7bff0000));
         group[0x1c] = std::byte(14);
         put(group, 0x20, listHeader);
-        globals[groupIndex] = arena.append(group);
-        const auto globalList = arena.append(std::as_bytes(std::span(globals)));
-        transaction.stageValue(hero.dcb + gowr::globalBranches, globalList);
+        globals.items[groupIndex] = arena.append(group);
+        const auto globalList = arena.append(std::as_bytes(std::span(globals.items)));
+        stageExpected(transaction, hero.dcb + gowr::globalBranches, globals.pointer, globalList);
 
         std::vector<std::byte> action(0x30);
         put(action, 0x10, UINT64_MAX);
@@ -191,6 +203,7 @@ PreparedPatch PatchEngine::prepare(IMemoryAccessor& memory, Address imageBase, c
         const auto ownerAddress = arena.append(owner);
         // cac160 calls 5e3290: the handle fields belong to object->+8.
         handle = playerHandle(memory, hero);
+        if (!handle) throw std::runtime_error("Player does not use the supported native creature handle");
         Address slot = 0;
         for (std::uint32_t i = 0; i < gowr::globalBlockSlotCount; ++i) {
             const auto entry = imageBase + gowr::globalBlockSlots + i * 16;
@@ -214,7 +227,7 @@ PreparedPatch PatchEngine::prepare(IMemoryAccessor& memory, Address imageBase, c
 bool PatchEngine::matchesContext(const IMemoryAccessor& memory, Address imageBase,
                                 const HeroState& hero, const PreparedPatch& plan) {
     return VersionGuard::findHero(memory, imageBase) == hero && VersionGuard::matchesHero(memory, hero) &&
-           (!plan.playerHandle || playerHandle(memory, hero) == *plan.playerHandle);
+           (!plan.playerHandle || playerHandle(memory, hero) == plan.playerHandle);
 }
 
 } // namespace heimdall

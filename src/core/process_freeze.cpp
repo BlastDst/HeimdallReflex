@@ -2,6 +2,7 @@
 #include "win32_error.hpp"
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace heimdall {
 
@@ -38,8 +39,7 @@ ProcessFreeze::~ProcessFreeze() noexcept {
 
 void ProcessFreeze::release() {
     if (state_) {
-        if (!CloseHandle(state_)) throw win32Error("Close process state object");
-        state_ = nullptr;
+        if (!CloseHandle(std::exchange(state_, nullptr))) throw win32Error("Close process state object");
     }
     if (suspendedProcess_) {
         const auto status = resume_(suspendedProcess_);

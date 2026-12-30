@@ -97,9 +97,10 @@ int childMain(int argc, wchar_t** argv) {
                       {edits.begin(), edits.end()}});
         memory.enableWriting();
         ProcessFreeze freeze(memory.handle());
-        if (std::wstring_view(argv[5]) == L"partial") {
+        if (std::wstring_view(argv[5]) == L"partial" || std::wstring_view(argv[5]) == L"mixed") {
             // A forced stop between two writes, before commit can finish.
-            assert(memory.write(address, &patched[0], sizeof(patched[0])));
+            const auto size = std::wstring_view(argv[5]) == L"mixed" ? 4 : sizeof(patched[0]);
+            assert(memory.write(address, &patched[0], size));
         } else {
             transaction.commit();
         }
@@ -190,7 +191,35 @@ int wmain(int argc, wchar_t** argv) {
         }
         const auto args = std::to_wstring(target.process.dwProcessId) + L" " + std::to_wstring(address) +
                           L" \"" + journalPath.wstring() + L"\"";
-        for (const auto mode : {L"complete", L"partial"}) {
+        {
+            PatchTransaction planned(memory);
+            planned.stageValue(address, patched[0]);
+            planned.stageValue(address + 8, patched[1]);
+            const auto edits = planned.snapshot();
+            constexpr auto mixedFirst = (original[0] & 0xffffffff00000000ull) | (patched[0] & 0xffffffffull);
+            constexpr auto mixedSecond = (original[1] & 0xffffffff00000000ull) | (patched[1] & 0xffffffffull);
+            for (const auto state : {std::array{original[0], patched[1]}, std::array{mixedFirst, mixedSecond}}) {
+                journal.save({memory.identity(), 0, address, ParryMode::AlwaysPerfectOnBlock, false,
+                              {edits.begin(), edits.end()}});
+                {
+                    ProcessFreeze freeze(memory.handle());
+                    assert(memory.write(address, state.data(), sizeof(state)));
+                    freeze.release();
+                }
+                assert(PatchTransaction::inspect(memory, edits) == PatchState::Conflict);
+                Child rejected(L"--disable " + args);
+                assert(rejected.result() == 12);
+                assert(journal.load() && (load<std::array<std::uint64_t, 2>>(memory, address) == state));
+                {
+                    ProcessFreeze freeze(memory.handle());
+                    assert(memory.write(address, original.data(), sizeof(original)));
+                    freeze.release();
+                }
+                journal.remove();
+            }
+        }
+        std::cout << "PASS real-process recovery rejects last-only and two mixed fields; target and journal preserved\n";
+        for (const auto mode : {L"complete", L"partial", L"mixed"}) {
             ResetEvent(ready.value);
             Child worker(L"--arm " + args + L" " + mode + L" " + eventName);
             assert(WaitForSingleObject(ready.value, 5000) == WAIT_OBJECT_0);
@@ -206,7 +235,9 @@ int wmain(int argc, wchar_t** argv) {
             Sleep(60);
             assert(load<LONG>(memory, heartbeatAddress) > stopped);
             assert(memory.alive());
-            assert(load<std::uint64_t>(memory, address) == patched[0]);
+            const auto expectedFirst = std::wstring_view(mode) == L"mixed"
+                ? (original[0] & 0xffffffff00000000ull) | (patched[0] & 0xffffffffull) : patched[0];
+            assert(load<std::uint64_t>(memory, address) == expectedFirst);
             assert(load<std::uint64_t>(memory, address + 8) ==
                 (std::wstring_view(mode) == L"complete" ? patched[1] : original[1]));
             if (std::wstring_view(mode) == L"complete") {

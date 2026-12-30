@@ -53,11 +53,23 @@ public static class Win32Smoke {
     public struct Rect { public int left, top, right, bottom; }
     [DllImport("user32.dll")]
     public static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
+    [StructLayout(LayoutKind.Sequential)]
+    struct MonitorInfo { public int size; public Rect monitor, work; public uint flags; }
+    [DllImport("user32.dll")]
+    static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern bool GetMonitorInfoW(IntPtr monitor, ref MonitorInfo info);
+    public static Rect WorkArea(IntPtr hwnd) {
+        var info = new MonitorInfo { size = Marshal.SizeOf(typeof(MonitorInfo)) };
+        if (!GetMonitorInfoW(MonitorFromWindow(hwnd, 2), ref info))
+            throw new System.ComponentModel.Win32Exception();
+        return info.work;
+    }
     [DllImport("user32.dll")]
     static extern IntPtr SendMessageTimeoutW(IntPtr hwnd, uint msg, IntPtr wParam, ref Rect rect,
         uint flags, uint timeout, out IntPtr result);
     public static void ChangeDpi(IntPtr hwnd, int dpi) {
-        var rect = new Rect { left = 40, top = 40 };
+        var rect = new Rect { left = 100000, top = 100000, right = 100001, bottom = 100001 };
         IntPtr result;
         if (SendMessageTimeoutW(hwnd, 0x02E0, (IntPtr)(dpi | (dpi << 16)), ref rect,
             2, 2000, out result) == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
@@ -74,6 +86,7 @@ $testExe = Join-Path $directory 'HeimdallReflex.exe'
 Copy-Item -LiteralPath $Executable -Destination $testExe
 $logPath = Join-Path $directory 'HeimdallReflex.log'
 $process = Start-Process -FilePath $testExe -WorkingDirectory $directory -WindowStyle Hidden -PassThru
+$passed = $false
 try {
     $window = [IntPtr]::Zero
     for ($i = 0; $i -lt 40 -and $window -eq [IntPtr]::Zero; $i++) {
@@ -97,8 +110,15 @@ try {
         if (-not [Win32Smoke]::GetWindowRect($window, [ref]$rect)) { throw 'GetWindowRect failed' }
         if (($rect.right - $rect.left) -ne (312 * $dpi / 96) -or
             ($rect.bottom - $rect.top) -ne (376 * $dpi / 96)) { throw "Wrong flyout dimensions at $dpi DPI" }
+        $work = [Win32Smoke]::WorkArea($window)
+        $margin = 10 * $dpi / 96
+        if ($rect.left -lt $work.left + $margin -or $rect.top -lt $work.top + $margin -or
+            $rect.left -gt [Math]::Max($work.left + $margin, $work.right - 312 * $dpi / 96 - $margin) -or
+            $rect.top -gt [Math]::Max($work.top + $margin, $work.bottom - 376 * $dpi / 96 - $margin)) {
+            throw "Flyout was not clamped to work area at $dpi DPI"
+        }
     }
-    Write-Host 'PASS WM_DPICHANGED dimensions at 96/120/144/192 DPI'
+    Write-Host 'PASS WM_DPICHANGED dimensions and off-screen suggestion clamping at 96/120/144/192 DPI'
     [Win32Smoke]::BeginMenus($process.Id)
     try {
         foreach ($events in @(@(0x0205, 0x007B), @(0x007B, 0x0205), @(0x0205), @(0x007B))) {
@@ -120,9 +140,18 @@ try {
     if ($process.ExitCode -ne 0) { throw "Expected exit code 0, got $($process.ExitCode)" }
     if (Test-Path $logPath) { throw "Unexpected crash log: $(Get-Content $logPath -Raw)" }
     Write-Host 'PASS tray cold start, flyout show and WM_CLOSE exit code 0 without log'
+    $passed = $true
 } finally {
     if (-not $process.HasExited) {
         Stop-Process -Id $process.Id -Force
         $process.WaitForExit()
+    }
+    if ($passed) {
+        $resolvedDirectory = (Resolve-Path -LiteralPath $directory).Path
+        $testsRoot = (Resolve-Path -LiteralPath (Join-Path $root 'build\tests')).Path.TrimEnd('\') + '\'
+        if (-not $resolvedDirectory.StartsWith($testsRoot, [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Refusing to remove a smoke directory outside build\tests'
+        }
+        Remove-Item -LiteralPath $resolvedDirectory -Recurse -Force
     }
 }

@@ -19,6 +19,12 @@ unsigned windowDpi(HWND window) {
     const auto dpi = GetDpiForWindow(window);
     return dpi ? dpi : 96;
 }
+POINT clampToWorkArea(POINT point, int width, int height, const RECT& work, int margin) {
+    const auto left = work.left + margin, top = work.top + margin;
+    point.x = std::clamp(point.x, left, std::max(left, work.right - width - margin));
+    point.y = std::clamp(point.y, top, std::max(top, work.bottom - height - margin));
+    return point;
+}
 DWORD WINAPI playTone(void* value) {
     const auto enabled = reinterpret_cast<UINT_PTR>(value) != 0;
     Beep(enabled ? 880 : 440, enabled ? 55 : 65);
@@ -118,11 +124,8 @@ void TrayHost::show() {
     if (iconRect.bottom <= info.rcWork.top) y = info.rcWork.top + margin;
     if (iconRect.right <= info.rcWork.left) x = info.rcWork.left + margin;
     if (iconRect.left >= info.rcWork.right) x = info.rcWork.right - width - margin;
-    const auto left = static_cast<int>(info.rcWork.left + margin);
-    const auto top = static_cast<int>(info.rcWork.top + margin);
-    x = std::clamp(x, left, std::max(left, static_cast<int>(info.rcWork.right - width - margin)));
-    y = std::clamp(y, top, std::max(top, static_cast<int>(info.rcWork.bottom - height - margin)));
-    if (!SetWindowPos(window_, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW))
+    const auto point = clampToWorkArea({x, y}, width, height, info.rcWork, margin);
+    if (!SetWindowPos(window_, HWND_TOPMOST, point.x, point.y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW))
         throw win32Error("SetWindowPos(flyout)");
     updateWindowRegion();
     if (!SetTimer(window_, dismissTimer, 100, nullptr)) throw win32Error("SetTimer(dismiss)");
@@ -156,7 +159,10 @@ void TrayHost::paint() {
     target_->BeginDraw(); panel_->draw(*target_.Get(), controller_.state());
     const auto result = target_->EndDraw();
     EndPaint(window_, &paint);
-    if (result == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)) target_.Reset();
+    if (result == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)) {
+        target_.Reset();
+        if (IsWindowVisible(window_)) InvalidateRect(window_, nullptr, FALSE);
+    }
     else check(result, "Draw flyout");
 }
 
@@ -236,8 +242,13 @@ LRESULT TrayHost::message(UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
     case WM_DPICHANGED: {
         const auto* suggested = reinterpret_cast<const RECT*>(lParam);
-        if (!SetWindowPos(window_, nullptr, suggested->left, suggested->top,
-            MulDiv(312, LOWORD(wParam), 96), MulDiv(376, HIWORD(wParam), 96),
+        const auto width = MulDiv(312, LOWORD(wParam), 96), height = MulDiv(376, HIWORD(wParam), 96);
+        MONITORINFO info{}; info.cbSize = sizeof(info);
+        if (!GetMonitorInfoW(MonitorFromRect(suggested, MONITOR_DEFAULTTONEAREST), &info))
+            throw win32Error("GetMonitorInfoW(DPI)");
+        const auto point = clampToWorkArea({suggested->left, suggested->top}, width, height,
+            info.rcWork, MulDiv(10, LOWORD(wParam), 96));
+        if (!SetWindowPos(window_, nullptr, point.x, point.y, width, height,
             SWP_NOZORDER | SWP_NOACTIVATE)) throw win32Error("SetWindowPos(DPI)");
         target_.Reset();
         updateWindowRegion();

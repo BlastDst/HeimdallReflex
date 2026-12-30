@@ -3,28 +3,38 @@
 
 namespace heimdall {
 
-PatchState PatchTransaction::inspect(const IMemoryAccessor& memory, std::span<const PatchEdit> edits) {
-    bool original = true, replacement = !edits.empty();
-    for (const auto& edit : edits) {
+namespace {
+std::pair<PatchState, std::size_t> inspectPrefix(const IMemoryAccessor& memory, std::span<const PatchEdit> edits) {
+    bool ended = false;
+    std::size_t touched = 0;
+    for (std::size_t index = 0; index < edits.size(); ++index) {
+        const auto& edit = edits[index];
         const auto bytes = readBytes(memory, edit.address, edit.original.size());
-        original &= bytes == edit.original;
-        replacement &= bytes == edit.replacement;
-        // A killed WriteProcessMemory can leave a prefix copied. Only bytes
-        // belonging to this saved transaction may be restored.
+        if (bytes == edit.original) { ended = true; continue; }
+        if (ended) return {PatchState::Conflict, 0};
+        // Forward commit and reverse rollback can only leave one touched
+        // prefix, with at most one partially copied field at its boundary.
         for (std::size_t i = 0; i < bytes.size(); ++i) {
-            if (bytes[i] != edit.original[i] && bytes[i] != edit.replacement[i]) return PatchState::Conflict;
+            if (bytes[i] != edit.original[i] && bytes[i] != edit.replacement[i]) return {PatchState::Conflict, 0};
         }
+        touched = index + 1;
+        if (bytes != edit.replacement) ended = true;
     }
-    if (original) return PatchState::Original;
-    if (replacement) return PatchState::Applied;
-    return PatchState::Partial;
+    if (!touched) return {PatchState::Original, 0};
+    if (!ended) return {PatchState::Applied, touched};
+    return {PatchState::Partial, touched};
+}
+}
+
+PatchState PatchTransaction::inspect(const IMemoryAccessor& memory, std::span<const PatchEdit> edits) {
+    return inspectPrefix(memory, edits).first;
 }
 
 PatchTransaction::PatchTransaction(IMemoryAccessor& memory, std::vector<PatchEdit> saved)
     : memory_(memory), edits_(std::move(saved)) {
-    const auto state = inspect(memory_, edits_);
+    const auto [state, touched] = inspectPrefix(memory_, edits_);
     if (state == PatchState::Conflict) throw std::runtime_error("Recovery bytes conflict with saved transaction");
-    applied_ = state == PatchState::Original ? 0 : edits_.size();
+    applied_ = touched;
 }
 
 void PatchTransaction::stage(Address address, std::span<const std::byte> replacement) {

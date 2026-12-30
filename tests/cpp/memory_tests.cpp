@@ -2,6 +2,7 @@
 #include "../../src/core/gowr_offsets.hpp"
 #include "../../src/core/patch_transaction.hpp"
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cstring>
 #include <iostream>
@@ -14,6 +15,7 @@ public:
     std::map<Address, std::byte> bytes;
     std::size_t writes = 0;
     std::size_t failWrite = 0;
+    std::vector<Address> writeAddresses;
     bool read(Address address, void* data, std::size_t size) const override {
         auto* out = static_cast<std::byte*>(data);
         for (std::size_t i = 0; i < size; ++i) {
@@ -25,6 +27,7 @@ public:
     }
     bool write(Address address, const void* data, std::size_t size) override {
         ++writes;
+        writeAddresses.push_back(address);
         const bool partial = writes == failWrite;
         seed(address, data, partial ? size / 2 : size);
         return !partial;
@@ -147,4 +150,49 @@ int main() {
     try { staged.stage(overlapping); } catch (const std::logic_error&) { overlapRejected = true; }
     assert(overlapRejected);
     std::cout << "PASS prepared edits preserve authoritative original bytes and reject overlap/stolen slot with zero writes\n";
+
+    constexpr std::array<Address, 3> fields{0x400, 0x500, 0x600};
+    constexpr std::array<std::uint32_t, 3> before{0x11223344, 0x55667788, 0x99aabbcc};
+    constexpr std::array<std::uint32_t, 3> after{0xa1b2c3d4, 0xe5f60718, 0x293a4b5c};
+    const auto mixed = [&](std::size_t index) { return (before[index] & 0xffff0000u) | (after[index] & 0xffffu); };
+    const auto checkRecovery = [&](std::array<std::uint32_t, 3> current, PatchState expected, std::size_t touched) {
+        Memory memory;
+        PatchTransaction prepared(memory);
+        for (std::size_t i = 0; i < fields.size(); ++i) {
+            memory.seed(fields[i], before[i]);
+            prepared.stageValue(fields[i], after[i]);
+        }
+        const auto span = prepared.snapshot();
+        const std::vector<PatchEdit> edits(span.begin(), span.end());
+        const auto originals = memory.bytes;
+        for (std::size_t i = 0; i < fields.size(); ++i) memory.seed(fields[i], current[i]);
+        const auto snapshot = memory.bytes;
+        assert(PatchTransaction::inspect(memory, edits) == expected && memory.writes == 0);
+        if (expected == PatchState::Conflict) {
+            mustThrow([&] { PatchTransaction recovered(memory, edits); });
+            assert(memory.bytes == snapshot && memory.writes == 0);
+        } else {
+            PatchTransaction recovered(memory, edits);
+            recovered.rollback();
+            recovered.rollback();
+            assert(!recovered.active() && memory.bytes == originals && memory.writes == touched);
+            for (std::size_t i = 0; i < touched; ++i)
+                assert(memory.writeAddresses[i] == fields[touched - i - 1]);
+        }
+    };
+    checkRecovery(before, PatchState::Original, 0);
+    checkRecovery(after, PatchState::Applied, 3);
+    checkRecovery({before[0], before[1], after[2]}, PatchState::Conflict, 0);
+    checkRecovery({before[0], after[1], before[2]}, PatchState::Conflict, 0);
+    checkRecovery({after[0], before[1], after[2]}, PatchState::Conflict, 0);
+    checkRecovery({mixed(0), mixed(1), before[2]}, PatchState::Conflict, 0);
+    checkRecovery({after[0], mixed(1), after[2]}, PatchState::Conflict, 0);
+    checkRecovery({0, before[1], before[2]}, PatchState::Conflict, 0);
+    checkRecovery({after[0], before[1], before[2]}, PatchState::Partial, 1);
+    checkRecovery({after[0], after[1], before[2]}, PatchState::Partial, 2);
+    checkRecovery({mixed(0), before[1], before[2]}, PatchState::Partial, 1);
+    checkRecovery({after[0], mixed(1), before[2]}, PatchState::Partial, 2);
+    checkRecovery({after[0], after[1], mixed(2)}, PatchState::Partial, 3);
+    std::cout << "PASS recovery rejects last-only, gaps, multiple mixed fields and alien bytes without writes;\n"
+                 "     valid complete/mixed prefixes restore only touched fields in reverse order\n";
 }

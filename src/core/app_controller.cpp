@@ -198,7 +198,11 @@ void AppController::poll() {
         if (!disable()) { state_.detailLine = L"等待当前命中判定结束"; return; }
     }
     if (requested_ && !transaction_) {
-        if (!enable()) { state_.detailLine = L"等待主角状态稳定"; return; }
+        if (!enable()) {
+            connection(ConnectionState::AttachedStandby);
+            state_.detailLine = L"等待主角状态稳定";
+            return;
+        }
     }
     reconfigure_ = false;
     connection(transaction_ ? ConnectionState::Armed : ConnectionState::AttachedStandby);
