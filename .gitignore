@@ -1,0 +1,13 @@
+/build/
+/config.ini
+/recovery.bin
+/recovery.bin.tmp
+/HeimdallReflex.log
+.zig-cache/
+zig-cache/
+__pycache__/
+*.whl
+*.exe
+*.wad
+*.dcb
+zig.zip

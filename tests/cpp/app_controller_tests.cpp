@@ -1,0 +1,481 @@
+#include "../../src/core/app_controller.hpp"
+#include "../../src/core/patch_engine.hpp"
+#include "../../src/core/process_freeze.hpp"
+#include "../../src/core/gowr_offsets.hpp"
+#include <cassert>
+#include <cstring>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <set>
+
+using namespace heimdall;
+
+namespace {
+// Link-time process boundary doubles; AppController, PatchEngine, VersionGuard,
+// PatchTransaction and the on-disk RecoveryJournal are the production code.
+std::map<Address, std::byte> bytes;
+std::function<void()> onFreeze;
+std::function<void(Address, std::size_t)> onRead;
+std::function<void()> onArenaWritten;
+std::set<std::size_t> failedWrites;
+std::vector<std::size_t> failedWriteHits;
+std::vector<std::uint32_t> failedWindowValues;
+std::vector<Address> writeAddresses;
+std::size_t gameWrites, allocations;
+DWORD fixturePid = MAXDWORD;
+Address failedRead;
+bool frozen;
+std::filesystem::path journalPath;
+constexpr Address arena = 0x900000, branch = 0x700000, handleObject = 0x720000;
+constexpr Address slot = gowr::imageBase + gowr::globalBlockSlots;
+constexpr std::uint32_t originalWindow = 0x11223344;
+constexpr HeroState hero{0x100000, 0x110000, 0x120000, 0x130000, 0x140000};
+
+void seed(Address address, const void* data, std::size_t size) {
+    const auto* source = static_cast<const std::byte*>(data);
+    for (std::size_t i = 0; i < size; ++i) bytes[address + i] = source[i];
+}
+template<class T> void seed(Address address, T value) { seed(address, &value, sizeof(value)); }
+void zero(Address address, std::size_t size) {
+    const std::vector<std::byte> data(size);
+    seed(address, data.data(), size);
+}
+Address move(unsigned index) { return 0x200000 + index * 0x100; }
+
+// A real, never-started child supplies a suspended thread in readersIdle's
+// critical interval, without adding a production injection layer.
+struct SuspendedReader {
+    PROCESS_INFORMATION process{};
+    SuspendedReader() {
+        wchar_t executable[32768];
+        assert(GetModuleFileNameW(nullptr, executable, 32768));
+        STARTUPINFOW startup{}; startup.cb = sizeof(startup);
+        assert(CreateProcessW(executable, nullptr, nullptr, nullptr, FALSE,
+            CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process));
+        CONTEXT context{}; context.ContextFlags = CONTEXT_CONTROL;
+        assert(GetThreadContext(process.hThread, &context));
+        context.Rip = gowr::imageBase + 0xcac1a4;
+        assert(SetThreadContext(process.hThread, &context));
+    }
+    ~SuspendedReader() {
+        TerminateProcess(process.hProcess, 0);
+        WaitForSingleObject(process.hProcess, 5000);
+        CloseHandle(process.hThread); CloseHandle(process.hProcess);
+    }
+};
+
+void fixture() {
+    bytes.clear(); onFreeze = {}; onRead = {}; onArenaWritten = {}; failedWrites.clear();
+    failedWriteHits.clear(); failedWindowValues.clear(); writeAddresses.clear(); fixturePid = MAXDWORD;
+    gameWrites = allocations = 0; failedRead = 0; frozen = false;
+    const auto base = gowr::imageBase;
+    seed<std::uint16_t>(base, 0x5a4d);
+    seed<std::uint32_t>(base + 0x3c, 0x100);
+    seed<std::uint32_t>(base + 0x100, 0x4550);
+    seed<std::uint16_t>(base + 0x104, 0x8664);
+    seed(base + 0x108, gowr::timestamp);
+    seed<std::uint16_t>(base + 0x118, 0x20b);
+    seed(base + 0x130, base);
+    seed(base + 0x150, gowr::imageSize);
+    for (const auto& anchor : gowr::anchors) seed(base + anchor.rva, anchor.bytes.data(), anchor.bytes.size());
+    seed(gowr::imageBase + gowr::player, hero.gameObject);
+    seed(hero.gameObject + gowr::creature, hero.creature);
+    seed<Address>(hero.creature + gowr::moveSystem, 0x150000);
+    seed(0x150000, hero.moveSystem);
+    seed(hero.moveSystem + gowr::dcbData, hero.dcb);
+    seed(hero.dcb + gowr::moveList, hero.moves);
+    seed(hero.dcb + gowr::moveList + 8, gowr::moveCount);
+    seed<Address>(hero.dcb + gowr::globalBranches, 0x810000);
+    seed(hero.dcb + gowr::globalBranches + 8, gowr::globalBranchCount);
+    for (auto known : gowr::knownMoves) {
+        zero(move(known.index), 0x80);
+        seed(hero.moves + known.index * 8, move(known.index));
+        seed(move(known.index) + 0x68, known.name);
+    }
+    seed(hero.moves + 1009 * 8, move(1009));
+    seed<Address>(move(2422), 0x800000);
+    seed<std::uint32_t>(move(2422) + 8, 1);
+    seed(0x800000, branch);
+    zero(branch, 0x50);
+    seed(branch, move(1008));
+    seed<Address>(branch + 8, 0x730000);
+    seed(branch + 0x18, originalWindow);
+    seed<std::uint16_t>(branch + 0x42, 0x42);
+    zero(0x730000, 8); // Minimal native expression for publication tests.
+    zero(0x740000, 0x48);
+    seed<std::uint8_t>(0x740000, 1); // Native action container template.
+    seed<Address>(move(2449) + 0x20, 0x820000);
+    seed<std::uint32_t>(move(2449) + 0x28, 1);
+    seed<Address>(0x820000, 0x740000);
+    for (const auto index : {2421u, 2424u, 2448u, 2450u, 2460u, 2463u}) {
+        seed(hero.moves + index * 8, move(index));
+        const Address list = 0x830000 + index * 8;
+        seed(move(index) + 0x20, list);
+        seed<std::uint32_t>(move(index) + 0x28, 1);
+        seed<Address>(list, 0x740000);
+    }
+    for (unsigned i = 0; i < gowr::globalBranchCount; ++i) seed(0x810000 + i * 8, branch);
+    seed(hero.creature + 8, handleObject);
+    zero(handleObject, 0x200);
+    seed<std::uint32_t>(handleObject + 0x1e8, 1u << 25);
+    seed<std::uint16_t>(handleObject + 0x1dc, 0x1234);
+    seed<std::uint16_t>(handleObject + 0x1de, 7);
+    zero(slot, 512);
+}
+}
+
+namespace heimdall {
+// No real threads belong to this synthetic process: readersIdle is deterministic
+// without requesting an unsuspended current thread's context.
+ProcessMemory::ProcessMemory(DWORD) : handle_(GetCurrentProcess()), identity_{fixturePid, 1} {}
+ProcessMemory::~ProcessMemory() = default;
+void ProcessMemory::enableWriting() { writable_ = true; }
+bool ProcessMemory::alive() const { return true; }
+Address ProcessMemory::allocate(std::size_t size) { ++allocations; zero(arena, size); return arena; }
+bool ProcessMemory::read(Address address, void* data, std::size_t size) const {
+    if (frozen && address == failedRead) { failedRead = 0; return false; }
+    auto* out = static_cast<std::byte*>(data);
+    for (std::size_t i = 0; i < size; ++i) {
+        const auto it = bytes.find(address + i);
+        if (it == bytes.end()) return false;
+        out[i] = it->second;
+    }
+    const auto callback = onRead;
+    if (callback) callback(address, size);
+    return true;
+}
+bool ProcessMemory::write(Address address, const void* data, std::size_t size) {
+    assert(writable_);
+    if (address == arena) {
+        assert(!frozen); seed(address, data, size);
+        if (onArenaWritten) onArenaWritten();
+        return true;
+    }
+    assert(frozen);
+    writeAddresses.push_back(address);
+    const bool fail = failedWrites.contains(++gameWrites);
+    seed(address, data, fail ? size / 2 : size);
+    if (fail) {
+        failedWriteHits.push_back(gameWrites);
+        if (address == branch + 0x18) failedWindowValues.push_back(load<std::uint32_t>(*this, address));
+    }
+    return !fail;
+}
+ProcessFreeze::ProcessFreeze(HANDLE) {
+    assert(!resume_ && !suspendedProcess_);
+    assert(!frozen && std::filesystem::exists(journalPath));
+    if (onFreeze) onFreeze();
+    frozen = true;
+}
+ProcessFreeze::~ProcessFreeze() noexcept {
+    if (frozen) { assert(std::filesystem::exists(journalPath)); frozen = false; }
+}
+void ProcessFreeze::release() {
+    assert(frozen && std::filesystem::exists(journalPath));
+    frozen = false;
+}
+
+struct AppControllerTests {
+    static void run(const std::filesystem::path& directory) {
+        journalPath = directory / "recovery.bin";
+        const auto controller = [&] {
+            fixture();
+            RecoveryJournal(journalPath).remove();
+            auto app = std::make_unique<AppController>(directory);
+            app->memory_ = std::make_unique<ProcessMemory>(GetCurrentProcessId());
+            app->base_ = gowr::imageBase; app->hero_ = hero;
+            app->config_.mode = ParryMode::AutoPerfectParry;
+            app->config_.omniDirectional = true;
+            return app;
+        };
+        const auto rejects = [&](auto mutate) {
+            auto app = controller();
+            onFreeze = mutate;
+            assert(!app->enable());
+            assert(!frozen && !std::filesystem::exists(journalPath) && gameWrites == 0);
+        };
+        rejects([] { seed<std::uint64_t>(slot, 0xabcdef); seed<Address>(slot + 8, 0x123400); });
+        assert(load<std::uint64_t>(ProcessMemory(GetCurrentProcessId()), slot) == 0xabcdef);
+        rejects([] { seed<std::uint32_t>(branch + 0x18, 0x99999999); });
+        rejects([] { seed<Address>(gowr::imageBase + gowr::player, 0); });
+        rejects([] { seed<std::uint16_t>(handleObject + 0x1dc, 0x2345); });
+        rejects([] { seed<std::uint32_t>(handleObject + 0x1e8, 0); });
+        rejects([] { seed<std::uint64_t>(move(1008) + 0x68, 0); });
+        std::cout << "PASS production enable rejects occupied slot, stale field, hero, handle and move identity; zero game writes\n";
+
+        const auto rejectsSourceSwap = [&](ParryMode mode, Address field, Address source, std::size_t copiedSize) {
+            auto app = controller(); app->config_.mode = mode;
+            constexpr Address replacementSource = 0x880000;
+            const auto sourceBytes = readBytes(*app->memory_, source, copiedSize);
+            seed(replacementSource, sourceBytes.data(), sourceBytes.size());
+            unsigned hits = 0;
+            onRead = [&](Address address, std::size_t size) {
+                if (!frozen && address == source && size == copiedSize && !hits) {
+                    ++hits;
+                    seed(field, replacementSource); // Happens after source A was copied.
+                }
+            };
+            assert(!app->enable());
+            assert(hits == 1 && !frozen && gameWrites == 0 && !std::filesystem::exists(journalPath));
+            assert(load<Address>(*app->memory_, field) == replacementSource);
+        };
+        rejectsSourceSwap(ParryMode::AutoPerfectParry, branch + 8, 0x730000, 8);
+        rejectsSourceSwap(ParryMode::AutoPerfectParry, hero.dcb + gowr::globalBranches,
+                          0x810000, gowr::globalBranchCount * sizeof(Address));
+        rejectsSourceSwap(ParryMode::AlwaysPerfectOnBlock, move(2421) + 0x20, 0x830000 + 2421 * 8, 8);
+        std::cout << "PASS production prepare rejects expression, global table and held-action source swaps after copying;\n"
+                     "     injected once, replacement source preserved, zero game writes, journal removed after thaw\n";
+        for (const bool replacePointer : {false, true}) {
+            auto app = controller(); app->config_.mode = ParryMode::AlwaysPerfectOnBlock;
+            constexpr auto field = 0x200000 + 2421 * 0x100 + 0x20;
+            constexpr Address newList = 0x880000;
+            seed<Address>(newList, 0x740000); seed<Address>(newList + 8, 0x740000);
+            unsigned hits = 0;
+            onRead = [&](Address address, std::size_t size) {
+                if (!frozen && address == field && size == 12 && !hits) {
+                    ++hits;
+                    if (replacePointer) seed(field, newList);
+                    seed<std::uint32_t>(field + 8, 2);
+                }
+            };
+            assert(!app->enable());
+            assert(hits == 1 && !frozen && gameWrites == 0 && !std::filesystem::exists(journalPath));
+            assert(load<Address>(*app->memory_, field) == (replacePointer ? newList : 0x830000 + 2421 * 8));
+            assert(load<std::uint32_t>(*app->memory_, field + 8) == 2);
+        }
+        std::cout << "PASS held-action header pointer/count swap and count-only growth after 12-byte read reject publication\n";
+        {
+            auto app = controller(); unsigned hits = 0;
+            onArenaWritten = [&] { ++hits; seed<std::uint64_t>(slot, 0xabcdef); };
+            assert(!app->enable());
+            assert(hits == 1 && !frozen && gameWrites == 0 && !std::filesystem::exists(journalPath));
+            assert(load<std::uint64_t>(*app->memory_, slot) == 0xabcdef);
+        }
+        std::cout << "PASS slot stolen after arena upload and before transaction loading is preserved without publication\n";
+
+        {
+            auto app = controller();
+            onFreeze = [&] { seed<std::uint16_t>(handleObject + 0x1dc,
+                load<std::uint16_t>(*app->memory_, handleObject + 0x1dc) + 1); };
+            for (int i = 0; i < 4; ++i) assert(!app->enable());
+            assert(allocations == 1 && gameWrites == 0);
+            onFreeze = {};
+            assert(app->enable());
+            assert(app->transaction_->active() && !app->unpublishedArena_);
+            const auto saved = app->journal_.load();
+            assert(saved && PatchTransaction::inspect(*app->memory_, saved->edits) == PatchState::Applied);
+            app->requested_ = true;
+            app->connection(ConnectionState::Armed);
+            unsigned freezes = 0;
+            onFreeze = [&] {
+                if (++freezes > 1) seed<std::uint16_t>(handleObject + 0x1dc,
+                    load<std::uint16_t>(*app->memory_, handleObject + 0x1dc) + 1);
+            };
+            auto config = app->config_; config.omniDirectional = false;
+            app->configure(config); // Old patch restored; replacement plan rejected.
+            assert(freezes == 2 && app->reconfigure_ && !app->transaction_);
+            assert(app->state_.conn == ConnectionState::AttachedStandby && !app->state_.enabled &&
+                   !app->state_.hasBackupSnapshot && !std::filesystem::exists(journalPath));
+            config.soundFeedback = !config.soundFeedback;
+            app->configure(config);
+            assert(freezes == 3 && app->reconfigure_ && !app->state_.enabled);
+            onFreeze = {};
+            app->poll();
+            assert(!app->reconfigure_ && app->state_.conn == ConnectionState::Armed && app->state_.enabled &&
+                   app->state_.hasBackupSnapshot && !app->state_.omniDirectional);
+            const auto updated = app->journal_.load();
+            assert(updated && !updated->omniDirectional &&
+                   PatchTransaction::inspect(*app->memory_, updated->edits) == PatchState::Applied);
+        }
+        std::cout << "PASS rejected attempts reuse unpublished arena; publication and journal share bytes; pending reconfiguration persists\n";
+
+        const auto throwsAndCleans = [&](auto inject, const std::string& error, std::size_t writes,
+                                         std::set<std::size_t> failures = {}) {
+            auto app = controller();
+            unsigned hits = 0;
+            onFreeze = [&] { ++hits; inject(); }; failedWrites = failures;
+            bool caught = false;
+            try { app->enable(); }
+            catch (const std::runtime_error& failure) { caught = std::string(failure.what()).starts_with(error); }
+            assert(caught && hits == 1 && !frozen && !std::filesystem::exists(journalPath));
+            assert(gameWrites == writes && failedWriteHits == std::vector<std::size_t>(failures.begin(), failures.end()));
+            if (!failures.empty()) assert(failedWindowValues == std::vector<std::uint32_t>{0x11220000});
+            assert(load<Address>(*app->memory_, branch + 8) == 0x730000);
+            assert(load<std::uint32_t>(*app->memory_, branch + 0x18) == originalWindow);
+        };
+        throwsAndCleans([] { throw std::runtime_error("freeze constructor failure"); }, "freeze constructor failure", 0);
+        throwsAndCleans([] { bytes.erase(gowr::imageBase + gowr::player); }, "Read failed", 0);
+        throwsAndCleans([] { failedRead = branch + 0x18; }, "Read failed", 0);
+        throwsAndCleans([] {}, "Patch write failed; original bytes restored", 4, {2});
+        std::cout << "PASS freeze/check exceptions and fully restored partial writes clean journal after unfreeze\n";
+        {
+            auto app = controller(); failedWrites = {2, 3};
+            bool caught = false;
+            try { app->enable(); }
+            catch (const std::runtime_error& error) {
+                caught = std::string(error.what()).starts_with("Restore failed; snapshot retained");
+            }
+            assert(caught && !frozen && std::filesystem::exists(journalPath));
+            assert(gameWrites == 3 && (failedWriteHits == std::vector<std::size_t>{2, 3}));
+            assert((failedWindowValues == std::vector<std::uint32_t>{0x11220000, originalWindow}));
+            assert(!app->unpublishedArena_);
+            const auto record = app->journal_.load();
+            assert(record && PatchTransaction::inspect(*app->memory_, record->edits) == PatchState::Partial);
+        }
+        std::cout << "PASS failed partial-write rollback retains recovery journal\n";
+        {
+            auto app = controller();
+            HANDLE locked = INVALID_HANDLE_VALUE;
+            onFreeze = [&] {
+                locked = CreateFileW(journalPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                assert(locked != INVALID_HANDLE_VALUE);
+                throw std::runtime_error("original freeze error");
+            };
+            bool caught = false;
+            try { app->enable(); }
+            catch (const std::runtime_error& error) { caught = std::string(error.what()) == "original freeze error"; }
+            CloseHandle(locked);
+            assert(caught && !frozen && std::filesystem::exists(journalPath));
+        }
+        RecoveryJournal(journalPath).remove();
+        std::cout << "PASS cleanup failure preserves original exception\n";
+
+        const auto reopen = [&] {
+            // Keep bytes and recovery.bin: exercise the production restart path.
+            auto app = std::make_unique<AppController>(directory);
+            app->memory_ = std::make_unique<ProcessMemory>(GetCurrentProcessId());
+            app->base_ = gowr::imageBase;
+            return app;
+        };
+        const auto assertOriginals = [&](const auto& originals) {
+            for (const auto& [address, value] : originals) assert(bytes.at(address) == value);
+        };
+        for (const bool partial : {false, true}) {
+            auto app = controller(); app->config_.omniDirectional = false;
+            const auto originals = bytes;
+            assert(app->enable());
+            const auto record = *app->journal_.load();
+            if (partial) {
+                const auto& last = record.edits.back();
+                seed(last.address, last.original.data(), last.original.size());
+            }
+            auto differentConfig = app->config_;
+            differentConfig.mode = ParryMode::AlwaysPerfectOnBlock;
+            differentConfig.omniDirectional = true;
+            app->store_.save(differentConfig);
+            app.reset(); gameWrites = 0; writeAddresses.clear();
+            unsigned firstFieldReads = 0, freezes = 0;
+            onFreeze = [&] { ++freezes; };
+            onRead = [&](Address address, std::size_t size) {
+                if (address == record.edits.front().address && size == record.edits.front().original.size()) {
+                    assert(frozen); ++firstFieldReads;
+                }
+            };
+            app = reopen(); app->poll();
+            assert(!frozen && freezes == 1 && firstFieldReads == 1 && !app->saved_);
+            assert(app->config_.mode == record.mode && app->config_.omniDirectional == record.omniDirectional);
+            if (!partial) {
+                assert(app->state_.conn == ConnectionState::Armed && app->state_.enabled &&
+                       app->state_.hasBackupSnapshot && app->requested_ && gameWrites == 0);
+                assert(app->transaction_->applied() == record.edits.size() && std::filesystem::exists(journalPath));
+                app->requestStop();
+            }
+            const auto touched = record.edits.size() - (partial ? 1 : 0);
+            assert(gameWrites == touched && writeAddresses.size() == touched);
+            for (std::size_t i = 0; i < touched; ++i)
+                assert(writeAddresses[i] == record.edits[touched - i - 1].address);
+            assert(app->state_.conn == ConnectionState::AttachedStandby && !app->state_.enabled &&
+                   !app->state_.hasBackupSnapshot && !app->transaction_ && !std::filesystem::exists(journalPath));
+            assertOriginals(originals);
+        }
+        std::cout << "PASS production restart: one frozen inspection adopts complete patch, stays Armed, then stops exactly;\n"
+                     "     partial restart rolls back only the touched prefix in the same freeze and deletes journal after thaw\n";
+
+        for (const bool grow : {false, true}) {
+            auto app = controller(); const auto originals = bytes;
+            assert(app->enable()); const auto record = *app->journal_.load();
+            const auto& last = record.edits.back();
+            if (grow) seed(last.address, last.original.data(), last.original.size());
+            app.reset(); gameWrites = 0; writeAddresses.clear();
+            unsigned hits = 0;
+            onFreeze = [&] {
+                ++hits;
+                if (grow) seed(last.address, last.replacement.data(), last.replacement.size());
+                else for (const auto& edit : record.edits) seed(edit.address, edit.original.data(), edit.original.size());
+            };
+            app = reopen(); app->poll();
+            assert(hits == 1 && !frozen && gameWrites == 0);
+            assert(app->state_.enabled == grow && app->requested_ == grow);
+            assert(app->state_.conn == (grow ? ConnectionState::Armed : ConnectionState::AttachedStandby));
+            if (grow) {
+                assert(app->transaction_->applied() == record.edits.size() && std::filesystem::exists(journalPath));
+                onFreeze = {}; app->requestStop();
+            }
+            assert(!app->transaction_ && !std::filesystem::exists(journalPath));
+            assertOriginals(originals);
+        }
+        std::cout << "PASS production recovery uses frozen state after pre-freeze prefix growth or complete shrink\n";
+
+        {
+            auto app = controller(); assert(app->enable());
+            auto record = *app->journal_.load();
+            const auto& last = record.edits.back();
+            seed(last.address, last.original.data(), last.original.size());
+            SuspendedReader reader;
+            fixturePid = reader.process.dwProcessId;
+            record.process = {fixturePid, 1};
+            app->journal_.save(record);
+            app.reset(); gameWrites = 0; writeAddresses.clear();
+            app = reopen(); app->hero_ = hero; app->recover();
+            assert(!frozen && !app->saved_ && !app->requested_ && gameWrites == 0);
+            assert(app->transaction_->applied() == record.edits.size() - 1 && std::filesystem::exists(journalPath));
+            unsigned hits = 0;
+            std::map<Address, std::byte> changed;
+            onFreeze = [&] {
+                ++hits; seed(last.address, last.replacement.data(), last.replacement.size()); changed = bytes;
+            };
+            bool caught = false;
+            try { app->poll(); }
+            catch (const std::runtime_error& error) {
+                caught = std::string(error.what()) == "Patched fields changed; recovery snapshot retained";
+            }
+            assert(caught && hits == 1 && !frozen && gameWrites == 0 && writeAddresses.empty());
+            assert(bytes == changed && std::filesystem::exists(journalPath));
+        }
+        for (const bool shrinkAll : {false, true}) {
+            auto app = controller(); assert(app->enable());
+            const auto record = *app->journal_.load();
+            app.reset(); gameWrites = 0; writeAddresses.clear();
+            app = reopen(); app->poll();
+            assert(app->state_.enabled && gameWrites == 0);
+            unsigned hits = 0;
+            std::map<Address, std::byte> changed;
+            onFreeze = [&] {
+                ++hits;
+                const auto first = shrinkAll ? 0 : record.edits.size() - 1;
+                for (std::size_t i = first; i < record.edits.size(); ++i) {
+                    const auto& edit = record.edits[i]; seed(edit.address, edit.original.data(), edit.original.size());
+                }
+                changed = bytes;
+            };
+            bool caught = false;
+            try { app->requestStop(); }
+            catch (const std::runtime_error& error) {
+                caught = std::string(error.what()) == "Patched fields changed; recovery snapshot retained";
+            }
+            assert(caught && hits == 1 && !frozen && gameWrites == 0 && writeAddresses.empty());
+            assert(bytes == changed && std::filesystem::exists(journalPath));
+        }
+        RecoveryJournal(journalPath).remove();
+        std::cout << "PASS delayed partial recovery rejects prefix growth; adopted complete recovery rejects partial/full shrink;\n"
+                     "     zero rollback writes, mutated game bytes and recovery journal retained\n";
+    }
+};
+}
+
+int main(int argc, char** argv) {
+    assert(argc == 2);
+    AppControllerTests::run(argv[1]);
+}
