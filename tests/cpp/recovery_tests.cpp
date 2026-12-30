@@ -17,8 +17,11 @@ volatile LONG heartbeat = 0;
 bool hasStateObjects() {
     return GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateProcessStateChange") != nullptr;
 }
-std::unique_ptr<ProcessFreeze> freezeOnWindows11(ProcessMemory& memory) {
-    return hasStateObjects() ? std::make_unique<ProcessFreeze>(memory.handle()) : nullptr;
+void resumeSuspended(HANDLE process) {
+    using Resume = LONG (NTAPI*)(HANDLE);
+    const auto resume = reinterpret_cast<Resume>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtResumeProcess"));
+    assert(resume != nullptr);
+    assert(resume(process) >= 0);
 }
 
 struct Handle {
@@ -91,7 +94,7 @@ int childMain(int argc, wchar_t** argv) {
         journal.save({memory.identity(), 0, address, ParryMode::AlwaysPerfectOnBlock, false,
                       {edits.begin(), edits.end()}});
         memory.enableWriting();
-        const auto freeze = freezeOnWindows11(memory);
+        ProcessFreeze freeze(memory.handle());
         if (std::wstring_view(argv[5]) == L"partial") {
             // A forced stop between two writes, before commit can finish.
             assert(memory.write(address, &patched[0], sizeof(patched[0])));
@@ -112,7 +115,7 @@ int childMain(int argc, wchar_t** argv) {
     if (state == PatchState::Conflict) return 12;
     PatchTransaction recovered(memory, record->edits);
     memory.enableWriting();
-    const auto freeze = freezeOnWindows11(memory);
+    ProcessFreeze freeze(memory.handle());
     recovered.rollback();
     if (PatchTransaction::inspect(memory, record->edits) != PatchState::Original) return 13;
     journal.remove();
@@ -144,10 +147,26 @@ int wmain(int argc, wchar_t** argv) {
         ProcessMemory memory(target.process.dwProcessId);
         memory.enableWriting();
         {
-            const auto freeze = freezeOnWindows11(memory);
+            ProcessFreeze freeze(memory.handle());
+            assert(freeze.usesStateObject() == hasStateObjects());
             const auto stopped = load<LONG>(memory, heartbeatAddress);
             Sleep(60);
-            if (freeze) assert(load<LONG>(memory, heartbeatAddress) == stopped);
+            assert(load<LONG>(memory, heartbeatAddress) == stopped);
+        }
+        {
+            const auto resumed = load<LONG>(memory, heartbeatAddress);
+            Sleep(60);
+            assert(load<LONG>(memory, heartbeatAddress) > resumed);
+        }
+        try {
+            ProcessFreeze freeze(memory.handle());
+            throw std::runtime_error("unwind test");
+        } catch (const std::runtime_error&) {
+        }
+        {
+            const auto afterUnwind = load<LONG>(memory, heartbeatAddress);
+            Sleep(60);
+            assert(load<LONG>(memory, heartbeatAddress) > afterUnwind);
         }
         const auto args = std::to_wstring(target.process.dwProcessId) + L" " + std::to_wstring(address) +
                           L" \"" + journalPath.wstring() + L"\"";
@@ -157,8 +176,13 @@ int wmain(int argc, wchar_t** argv) {
             assert(WaitForSingleObject(ready.value, 5000) == WAIT_OBJECT_0);
             const auto stopped = load<LONG>(memory, heartbeatAddress);
             Sleep(60);
-            if (hasStateObjects()) assert(load<LONG>(memory, heartbeatAddress) == stopped);
+            assert(load<LONG>(memory, heartbeatAddress) == stopped);
             worker.kill();
+            Sleep(60);
+            if (!hasStateObjects()) {
+                assert(load<LONG>(memory, heartbeatAddress) == stopped);
+                resumeSuspended(memory.handle());
+            }
             Sleep(60);
             assert(load<LONG>(memory, heartbeatAddress) > stopped);
             assert(memory.alive());
@@ -184,8 +208,10 @@ int wmain(int argc, wchar_t** argv) {
         std::cout << "PASS actual TerminateProcess: restart adopts enabled patch and saved mode,\n"
                      "     disable restores every original byte, partial commit recovers,\n"
                      "     wrong process creation time is rejected without modifying target\n";
-        std::cout << (hasStateObjects() ? "PASS process-state freeze is released on owner kill\n" :
-            "SKIP process-state freeze: host does not export Windows 11 state APIs\n");
+        std::cout << "PASS ProcessFreeze suspends and resumes heartbeat (normal scope and stack unwind)\n";
+        std::cout << (hasStateObjects()
+            ? "PASS Win11 process-state branch: kernel auto-resumes target on owner kill\n"
+            : "PASS Win10 NtSuspendProcess branch: target resumes after owner kill cleanup, rollback verified\n");
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

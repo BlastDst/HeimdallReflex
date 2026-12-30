@@ -15,6 +15,10 @@ constexpr wchar_t className[] = L"HeimdallReflex_TrayHost";
 void check(HRESULT result, const char* operation) {
     if (FAILED(result)) throw std::runtime_error(std::string(operation) + ": " + std::to_string(result));
 }
+unsigned windowDpi(HWND window) {
+    const auto dpi = GetDpiForWindow(window);
+    return dpi ? dpi : 96;
+}
 DWORD WINAPI playTone(void* value) {
     const auto enabled = reinterpret_cast<UINT_PTR>(value) != 0;
     Beep(enabled ? 880 : 440, enabled ? 55 : 65);
@@ -35,8 +39,9 @@ TrayHost::TrayHost(HINSTANCE instance, AppController& controller) : instance_(in
         WS_POPUP, 0, 0, 312, 376, nullptr, nullptr, instance_, this);
     if (!window_) throw win32Error("CreateWindowExW");
     const DWORD rounded = 2, dark = 1;
-    check(DwmSetWindowAttribute(window_, 33, &rounded, sizeof(rounded)), "DWM rounded corners");
-    check(DwmSetWindowAttribute(window_, 20, &dark, sizeof(dark)), "DWM dark mode");
+    hasSystemRoundedCorners_ = SUCCEEDED(DwmSetWindowAttribute(window_, 33, &rounded, sizeof(rounded)));
+    if (FAILED(DwmSetWindowAttribute(window_, 20, &dark, sizeof(dark))))
+        DwmSetWindowAttribute(window_, 19, &dark, sizeof(dark));
     taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
     icon_.cbSize = sizeof(icon_); icon_.hWnd = window_; icon_.uID = 1;
     icon_.uCallbackMessage = trayMessage;
@@ -57,31 +62,51 @@ TrayHost::~TrayHost() {
 
 void TrayHost::refresh(bool recreate) {
     const auto& state = controller_.state();
-    if (!icon_.hIcon || state.conn != iconState_) {
+    const bool add = !iconAdded_ || recreate;
+    const bool stateChanged = state.conn != iconState_;
+    if (!icon_.hIcon || stateChanged) {
         const auto next = createTrayIcon(*d2d_.Get(), state.conn, GetSystemMetrics(SM_CXSMICON));
         if (icon_.hIcon) DestroyIcon(icon_.hIcon);
         icon_.hIcon = next; iconState_ = state.conn;
     }
     const auto text = L"HeimdallReflex · " + state.statusHeadline;
-    wcsncpy_s(icon_.szTip, text.c_str(), _TRUNCATE);
-    icon_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
-    if (!Shell_NotifyIconW((!iconAdded_ || recreate) ? NIM_ADD : NIM_MODIFY, &icon_))
-        throw win32Error("Shell_NotifyIconW");
-    iconAdded_ = true; icon_.uVersion = NOTIFYICON_VERSION_4;
-    if (!Shell_NotifyIconW(NIM_SETVERSION, &icon_)) throw win32Error("Shell_NotifyIconW(version)");
+    const bool tipChanged = text != lastTip_;
+    if (add || stateChanged || tipChanged) {
+        wcsncpy_s(icon_.szTip, text.c_str(), _TRUNCATE);
+        lastTip_ = text;
+        icon_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
+        if (!Shell_NotifyIconW(add ? NIM_ADD : NIM_MODIFY, &icon_))
+            throw win32Error("Shell_NotifyIconW");
+        iconAdded_ = true;
+        if (add) {
+            icon_.uVersion = NOTIFYICON_VERSION_4;
+            if (!Shell_NotifyIconW(NIM_SETVERSION, &icon_)) throw win32Error("Shell_NotifyIconW(version)");
+        }
+    }
     InvalidateRect(window_, nullptr, FALSE);
 }
 
 void TrayHost::show() {
     NOTIFYICONIDENTIFIER id{}; id.cbSize = sizeof(id); id.hWnd = window_; id.uID = 1;
     RECT iconRect{};
-    check(Shell_NotifyIconGetRect(&id, &iconRect), "Shell_NotifyIconGetRect");
+    if (FAILED(Shell_NotifyIconGetRect(&id, &iconRect))) {
+        POINT cursor{};
+        if (GetCursorPos(&cursor)) {
+            iconRect = {cursor.x, cursor.y, cursor.x, cursor.y};
+        } else {
+            MONITORINFO fallback{}; fallback.cbSize = sizeof(fallback);
+            if (!GetMonitorInfoW(MonitorFromWindow(nullptr, MONITOR_DEFAULTTOPRIMARY), &fallback))
+                throw win32Error("GetMonitorInfoW");
+            iconRect = {fallback.rcWork.right, fallback.rcWork.bottom,
+                        fallback.rcWork.right, fallback.rcWork.bottom};
+        }
+    }
     const auto monitor = MonitorFromRect(&iconRect, MONITOR_DEFAULTTONEAREST);
     MONITORINFO info{}; info.cbSize = sizeof(info);
     if (!GetMonitorInfoW(monitor, &info)) throw win32Error("GetMonitorInfoW");
     // Move to the tray's monitor first so GetDpiForWindow reflects that monitor.
     SetWindowPos(window_, nullptr, iconRect.left, iconRect.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-    const auto scale = GetDpiForWindow(window_) / 96.0f;
+    const auto scale = windowDpi(window_) / 96.0f;
     const auto width = static_cast<int>(std::lround(312 * scale));
     const auto height = static_cast<int>(std::lround(376 * scale));
     const auto margin = static_cast<int>(std::lround(10 * scale));
@@ -94,14 +119,28 @@ void TrayHost::show() {
     y = std::clamp(y, static_cast<int>(info.rcWork.top + margin), static_cast<int>(info.rcWork.bottom - height - margin));
     if (!SetWindowPos(window_, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW))
         throw win32Error("SetWindowPos(flyout)");
+    updateWindowRegion();
     if (!SetTimer(window_, dismissTimer, 100, nullptr)) throw win32Error("SetTimer(dismiss)");
     InvalidateRect(window_, nullptr, FALSE);
+}
+
+void TrayHost::updateWindowRegion() {
+    if (hasSystemRoundedCorners_) return;
+    RECT rect{};
+    if (!GetWindowRect(window_, &rect)) throw win32Error("GetWindowRect");
+    const auto diameter = static_cast<int>(MulDiv(24, static_cast<int>(windowDpi(window_)), 96));
+    HRGN region = CreateRoundRectRgn(0, 0, rect.right - rect.left + 1, rect.bottom - rect.top + 1,
+                                     diameter, diameter);
+    if (!region || !SetWindowRgn(window_, region, TRUE)) {
+        if (region) DeleteObject(region);
+        throw win32Error("SetWindowRgn");
+    }
 }
 
 void TrayHost::paint() {
     PAINTSTRUCT paint{}; BeginPaint(window_, &paint);
     RECT client{}; GetClientRect(window_, &client);
-    const auto dpi = static_cast<float>(GetDpiForWindow(window_));
+    const auto dpi = static_cast<float>(windowDpi(window_));
     if (!target_) {
         auto properties = D2D1::RenderTargetProperties(); properties.dpiX = properties.dpiY = dpi;
         check(d2d_->CreateHwndRenderTarget(properties, D2D1::HwndRenderTargetProperties(window_,
@@ -179,9 +218,12 @@ LRESULT TrayHost::message(UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_PAINT: paint(); return 0;
     case WM_ERASEBKGND: return 1;
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
-    case WM_DPICHANGED: target_.Reset(); return 0;
+    case WM_DPICHANGED:
+        target_.Reset();
+        updateWindowRegion();
+        return 0;
     case WM_LBUTTONUP: {
-        const auto scale = GetDpiForWindow(window_) / 96.0f;
+        const auto scale = windowDpi(window_) / 96.0f;
         action(FlyoutPanel::actionAt(D2D1::Point2F(GET_X_LPARAM(lParam) / scale, GET_Y_LPARAM(lParam) / scale),
             controller_.state().conn)); return 0;
     }
@@ -198,7 +240,8 @@ LRESULT TrayHost::message(UINT msg, WPARAM wParam, LPARAM lParam) {
         case NIN_KEYSELECT: show(); break;
         case WM_LBUTTONDBLCLK:
             KillTimer(window_, clickTimer); doubleClickUp_ = true; action(FlyoutAction::ToggleEnabled); break;
-        case WM_CONTEXTMENU: menu(); break;
+        case WM_CONTEXTMENU:
+        case WM_RBUTTONUP: menu(); break;
         }
         return 0;
     case WM_TIMER:

@@ -21,7 +21,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             if (existing) PostMessageW(existing, WM_APP + 2, 0, 0);
             CloseHandle(singleton); return 0;
         }
-        if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
+        if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) &&
+            GetLastError() != ERROR_ACCESS_DENIED)
             throw win32Error("SetProcessDpiAwarenessContext");
         const auto result = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         if (FAILED(result)) throw std::runtime_error("CoInitializeEx failed");

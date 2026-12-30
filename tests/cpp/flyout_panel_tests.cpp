@@ -82,6 +82,8 @@ int main() {
             expect(pixel(200, 81) == (snapshot.enabled ? 0x342B22 : heimdall::theme::card),
                    "Master switch state color");
             expect(pixel(218, 352) == heimdall::theme::card, "Quit stays inside the flyout");
+            expect(pixel(156, 0) == (snapshot.enabled ? heimdall::theme::gold : heimdall::theme::borderIdle),
+                   "Flyout outer border reflects enabled state");
         }
         target.Reset();
         SelectObject(dc, original);

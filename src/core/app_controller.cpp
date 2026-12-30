@@ -113,11 +113,13 @@ void AppController::recover() {
 
 bool AppController::disable() {
     if (!transaction_) return true;
-    ProcessFreeze freeze(memory_->handle());
-    if (!readersIdle(memory_->identity().pid, base_)) return false;
-    if (PatchTransaction::inspect(*memory_, transaction_->snapshot()) == PatchState::Conflict)
-        throw std::runtime_error("Patched fields changed; recovery snapshot retained");
-    transaction_->rollback();
+    {
+        ProcessFreeze freeze(memory_->handle());
+        if (!readersIdle(memory_->identity().pid, base_)) return false;
+        if (PatchTransaction::inspect(*memory_, transaction_->snapshot()) == PatchState::Conflict)
+            throw std::runtime_error("Patched fields changed; recovery snapshot retained");
+        transaction_->rollback();
+    }
     journal_.remove();
     transaction_.reset();
     return true;
@@ -125,19 +127,29 @@ bool AppController::disable() {
 
 bool AppController::enable() {
     memory_->enableWriting();
-    ProcessFreeze freeze(memory_->handle());
-    if (!readersIdle(memory_->identity().pid, base_)) return false;
     const auto current = VersionGuard::findHero(*memory_, base_);
     if (!current || current != hero_ || !VersionGuard::matchesHero(*memory_, *current)) return false;
     const auto arena = memory_->allocate(PatchEngine::arenaSize);
     const auto plan = PatchEngine::prepare(*memory_, base_, *hero_, config_.mode, config_.omniDirectional, arena);
     if (!memory_->write(arena, plan.data.data(), plan.data.size())) throw memoryError("Write unpublished patch data", arena);
-    auto transaction = std::make_unique<PatchTransaction>(*memory_);
-    for (const auto& edit : plan.edits) transaction->stage(edit.address, edit.replacement);
+    auto staged = std::make_unique<PatchTransaction>(*memory_);
+    for (const auto& edit : plan.edits) staged->stage(edit.address, edit.replacement);
     // Flush the undo record before publishing any game-owned pointer or field.
     journal_.save({memory_->identity(), base_, hero_->dcb, config_.mode, config_.omniDirectional, plan.edits});
-    transaction_ = std::move(transaction);
-    transaction_->commit();
+    std::unique_ptr<PatchTransaction> committed;
+    {
+        ProcessFreeze freeze(memory_->handle());
+        if (readersIdle(memory_->identity().pid, base_) &&
+            PatchTransaction::inspect(*memory_, staged->snapshot()) == PatchState::Original) {
+            staged->commit();
+            committed = std::move(staged);
+        }
+    }
+    if (!committed) {
+        journal_.remove();
+        return false;
+    }
+    transaction_ = std::move(committed);
     return true;
 }
 

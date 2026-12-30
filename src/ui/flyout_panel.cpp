@@ -58,6 +58,11 @@ public:
         target_.FillRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), brush_.Get());
     }
 
+    void border(D2D1_RECT_F rect, float radius, std::uint32_t color) {
+        brush_->SetColor(D2D1::ColorF(color));
+        target_.DrawRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), brush_.Get(), 1.0f);
+    }
+
     void dot(float x, float y, float radius, std::uint32_t color) {
         brush_->SetColor(D2D1::ColorF(color));
         target_.FillEllipse(D2D1::Ellipse({x, y}, radius, radius), brush_.Get());
@@ -145,6 +150,7 @@ void FlyoutPanel::draw(ID2D1RenderTarget& target, const UiStateSnapshot& state) 
     paint.text(L"红圈与双蓝圈自动放行", small_.Get(), {14, 349, 205, 365}, theme::secondary);
     paint.box(quit, 6, theme::card);
     paint.text(L"退出并恢复", small_.Get(), {225, 341, 292, 358}, 0xF3A1A1);
+    paint.border({0.5f, 0.5f, 311.5f, 375.5f}, 12, state.enabled ? theme::gold : theme::borderIdle);
 }
 
 FlyoutAction FlyoutPanel::actionAt(D2D1_POINT_2F point, ConnectionState state) {

@@ -7,6 +7,7 @@ namespace heimdall::theme {
 inline constexpr int panelWidth = 312;
 inline constexpr int panelHeight = 376;
 inline constexpr std::uint32_t panel = 0x14181F;
+inline constexpr std::uint32_t borderIdle = 0x2E3646;
 inline constexpr std::uint32_t card = 0x1B2029;
 inline constexpr std::uint32_t well = 0x12161D;
 inline constexpr std::uint32_t gold = 0xD4A959;

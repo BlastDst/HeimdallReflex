@@ -16,6 +16,7 @@ private:
     LRESULT message(UINT message, WPARAM wParam, LPARAM lParam);
     void refresh(bool recreate = false);
     void show();
+    void updateWindowRegion();
     void menu();
     void action(FlyoutAction action);
     void paint();
@@ -27,8 +28,10 @@ private:
     UINT taskbarCreated_ = 0;
     bool quitting_ = false;
     bool iconAdded_ = false;
+    bool hasSystemRoundedCorners_ = false;
     bool doubleClickUp_ = false;
     ConnectionState iconState_ = ConnectionState::WaitingForGame;
+    std::wstring lastTip_;
     Microsoft::WRL::ComPtr<ID2D1Factory> d2d_;
     Microsoft::WRL::ComPtr<IDWriteFactory> write_;
     Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> target_;
