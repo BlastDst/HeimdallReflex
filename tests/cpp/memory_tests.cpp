@@ -45,16 +45,15 @@ template<class F> void mustThrow(F&& action) {
     assert(threw);
 }
 
-Memory baseline() {
+Memory baseline(Address b = gowr::imageBase) {
     Memory m;
-    const auto b = gowr::imageBase;
     m.seed<std::uint16_t>(b, 0x5a4d);
     m.seed<std::uint32_t>(b + 0x3c, 0x100);
     m.seed<std::uint32_t>(b + 0x100, 0x4550);
     m.seed<std::uint16_t>(b + 0x104, 0x8664);
     m.seed(b + 0x108, gowr::timestamp);
     m.seed<std::uint16_t>(b + 0x118, 0x20b);
-    m.seed(b + 0x130, b);
+    m.seed(b + 0x130, gowr::imageBase);
     m.seed(b + 0x150, gowr::imageSize);
     for (const auto& a : gowr::anchors) m.seed(b + a.rva, a.bytes.data(), a.bytes.size());
     m.seed<Address>(b + gowr::player, 0);
@@ -78,6 +77,52 @@ int main() {
     assert(changed.writes == 0);
     std::cout << "PASS image headers, six anchor mismatches, read-only rejection\n";
 
+    constexpr Address relocated = 0x00007ff7a3210000;
+    auto aslr = baseline(relocated);
+    const auto image = VersionGuard::inspectImage(aslr, relocated);
+    assert(image.matched && image.base == relocated && image.optionalImageBase == gowr::imageBase &&
+           image.timestamp == gowr::timestamp && image.imageSize == gowr::imageSize);
+    assert(VersionGuard::matchesImage(aslr, relocated));
+    aslr.seed(relocated + 0x130, relocated);
+    assert(VersionGuard::matchesImage(aslr, relocated));
+    assert(!VersionGuard::inspectImage(aslr, 0).matched);
+    assert(std::string(VersionGuard::inspectImage(aslr, relocated + 1).reason) == "base_alignment");
+    const auto rejectsImage = [&](Address field, auto value, const char* reason) {
+        auto altered = baseline(relocated); altered.seed(field, value);
+        const auto result = VersionGuard::inspectImage(altered, relocated);
+        assert(!result.matched && !result.readFailed && std::string(result.reason) == reason);
+        assert(!VersionGuard::matchesImage(altered, relocated) && altered.writes == 0);
+    };
+    rejectsImage(relocated, std::uint16_t{0}, "dos_signature");
+    rejectsImage(relocated + 0x3c, std::uint32_t{0}, "pe_offset");
+    rejectsImage(relocated + 0x100, std::uint32_t{0}, "pe_signature");
+    rejectsImage(relocated + 0x104, std::uint16_t{0x14c}, "machine");
+    rejectsImage(relocated + 0x108, gowr::timestamp + 1, "timestamp");
+    rejectsImage(relocated + 0x118, std::uint16_t{0x10b}, "optional_magic");
+    rejectsImage(relocated + 0x130, Address{0x180000000}, "optional_image_base");
+    rejectsImage(relocated + 0x150, gowr::imageSize + 1, "image_size");
+    for (std::size_t i = 0; i < gowr::anchors.size(); ++i) {
+        const auto& anchor = gowr::anchors[i];
+        for (std::size_t byte = 0; byte < anchor.bytes.size(); ++byte) {
+            auto altered = baseline(relocated);
+            altered.seed<std::uint8_t>(relocated + anchor.rva + byte, anchor.bytes[byte] ^ 1);
+            const auto rejected = VersionGuard::inspectImage(altered, relocated);
+            assert(!rejected.matched && !rejected.readFailed && rejected.failedAnchorIndex == static_cast<int>(i));
+            assert(!VersionGuard::matchesImage(altered, relocated) && altered.writes == 0);
+        }
+        auto altered = baseline(relocated);
+        altered.bytes.erase(relocated + anchor.rva);
+        const auto unreadable = VersionGuard::inspectImage(altered, relocated);
+        assert(!unreadable.matched && unreadable.readFailed && unreadable.failedAnchorIndex == static_cast<int>(i));
+        assert(!VersionGuard::matchesImage(altered, relocated) && altered.writes == 0);
+    }
+    for (const auto field : {relocated, relocated + 0x3c, relocated + 0x100, relocated + 0x150}) {
+        auto unreadable = baseline(relocated); unreadable.bytes.erase(field);
+        assert(VersionGuard::inspectImage(unreadable, relocated).readFailed);
+        assert(!VersionGuard::matchesImage(unreadable, relocated) && unreadable.writes == 0);
+    }
+    std::cout << "PASS ASLR preferred/runtime optional base, strict PE/anchor diagnostics, unreadable memory returns failure\n";
+
     const HeroState hero{0x10000,0x20000,0x30000,0x40000,0x50000};
     m.seed(gowr::imageBase + gowr::player, hero.gameObject);
     m.seed(hero.gameObject + 8, hero.creature);
@@ -95,8 +140,42 @@ int main() {
     }
     assert(VersionGuard::findHero(m, gowr::imageBase) == hero);
     assert(VersionGuard::matchesHero(m, hero));
+    const auto inspectedHero = VersionGuard::inspectHero(m, hero);
+    assert(inspectedHero.matched && inspectedHero.dcb == hero.dcb && inspectedHero.moveCount == gowr::moveCount);
+    auto otherHero = m; otherHero.seed<std::uint32_t>(hero.dcb + gowr::moveList + 8, 2100);
+    const auto other = VersionGuard::inspectHero(otherHero, hero);
+    assert(!other.matched && !other.readFailed && other.moveCount == 2100 &&
+           other.globalBranchCount == gowr::globalBranchCount && std::string(other.reason) == "move_count");
+    for (const auto field : {hero.dcb + gowr::moveList + 8, hero.moves + gowr::knownMoves[0].index * 8,
+                            Address{0x70000 + 0x68}}) {
+        auto unreadable = m; unreadable.bytes.erase(field);
+        assert(VersionGuard::inspectHero(unreadable, hero).readFailed && !VersionGuard::matchesHero(unreadable, hero));
+    }
+    for (const auto field : {gowr::imageBase + gowr::player, hero.gameObject + gowr::creature,
+                            hero.creature + gowr::moveSystem, Address{0x60000},
+                            hero.moveSystem + gowr::dcbData, hero.dcb + gowr::moveList}) {
+        auto unloaded = m; unloaded.bytes.erase(field);
+        bool readFailed = false;
+        assert(!VersionGuard::findHero(unloaded, gowr::imageBase, &readFailed) && readFailed);
+        unloaded.seed<Address>(field, 0);
+        assert(!VersionGuard::findHero(unloaded, gowr::imageBase, &readFailed) && !readFailed);
+    }
+    for (int failure = 0; failure < 3; ++failure) {
+        auto altered = m;
+        const auto field = hero.moves + gowr::knownMoves[1].index * 8;
+        if (failure == 0) altered.seed<Address>(field, 0);
+        else if (failure == 1) altered.bytes.erase(field);
+        else altered.seed<std::uint64_t>(0x70100 + 0x68, 0x12345678);
+        const auto result = VersionGuard::inspectHero(altered, hero);
+        assert(!result.matched && result.failedMoveIndex == 1042 && result.readFailed == (failure == 1));
+        assert(result.actualMoveName == (failure == 2 ? 0x12345678u : 0u));
+    }
+    std::cout << "PASS all 96 anchor bytes checked; hero lookup distinguishes unreadable/null at every link;\n"
+                 "     second known move never inherits the first move's diagnostic name\n";
     m.seed<std::uint64_t>(0x70000 + 0x68, 0);
     assert(!VersionGuard::matchesHero(m, hero));
+    const auto badMove = VersionGuard::inspectHero(m, hero);
+    assert(badMove.failedMoveIndex == gowr::knownMoves[0].index && badMove.actualMoveName == 0);
     assert(m.writes == 0);
     std::cout << "PASS loaded hero pointer chain, count and move identity checks\n";
 

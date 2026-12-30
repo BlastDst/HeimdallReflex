@@ -5,7 +5,9 @@
 #include <cassert>
 #include <cstring>
 #include <functional>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <set>
 
@@ -26,9 +28,10 @@ std::size_t gameWrites, allocations;
 DWORD fixturePid = MAXDWORD;
 Address failedRead;
 bool frozen;
+bool processAlive = true;
 std::filesystem::path journalPath;
 constexpr Address arena = 0x900000, branch = 0x700000, handleObject = 0x720000;
-constexpr Address slot = gowr::imageBase + gowr::globalBlockSlots;
+Address slot = gowr::imageBase + gowr::globalBlockSlots;
 constexpr std::uint32_t originalWindow = 0x11223344;
 constexpr HeroState hero{0x100000, 0x110000, 0x120000, 0x130000, 0x140000};
 
@@ -47,15 +50,18 @@ Address move(unsigned index) { return 0x200000 + index * 0x100; }
 // critical interval, without adding a production injection layer.
 struct SuspendedReader {
     PROCESS_INFORMATION process{};
-    SuspendedReader() {
+    explicit SuspendedReader(Address base = gowr::imageBase) {
         wchar_t executable[32768];
         assert(GetModuleFileNameW(nullptr, executable, 32768));
         STARTUPINFOW startup{}; startup.cb = sizeof(startup);
         assert(CreateProcessW(executable, nullptr, nullptr, nullptr, FALSE,
             CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process));
+        instructionPointer(base + 0xcac1a4);
+    }
+    void instructionPointer(Address rip) {
         CONTEXT context{}; context.ContextFlags = CONTEXT_CONTROL;
         assert(GetThreadContext(process.hThread, &context));
-        context.Rip = gowr::imageBase + 0xcac1a4;
+        context.Rip = rip;
         assert(SetThreadContext(process.hThread, &context));
     }
     ~SuspendedReader() {
@@ -65,21 +71,21 @@ struct SuspendedReader {
     }
 };
 
-void fixture() {
+void fixture(Address base = gowr::imageBase) {
     bytes.clear(); onFreeze = {}; onRead = {}; onArenaWritten = {}; failedWrites.clear();
     failedWriteHits.clear(); failedWindowValues.clear(); writeAddresses.clear(); fixturePid = MAXDWORD;
-    gameWrites = allocations = 0; failedRead = 0; frozen = false;
-    const auto base = gowr::imageBase;
+    gameWrites = allocations = 0; failedRead = 0; frozen = false; processAlive = true;
+    slot = base + gowr::globalBlockSlots;
     seed<std::uint16_t>(base, 0x5a4d);
     seed<std::uint32_t>(base + 0x3c, 0x100);
     seed<std::uint32_t>(base + 0x100, 0x4550);
     seed<std::uint16_t>(base + 0x104, 0x8664);
     seed(base + 0x108, gowr::timestamp);
     seed<std::uint16_t>(base + 0x118, 0x20b);
-    seed(base + 0x130, base);
+    seed(base + 0x130, gowr::imageBase);
     seed(base + 0x150, gowr::imageSize);
     for (const auto& anchor : gowr::anchors) seed(base + anchor.rva, anchor.bytes.data(), anchor.bytes.size());
-    seed(gowr::imageBase + gowr::player, hero.gameObject);
+    seed(base + gowr::player, hero.gameObject);
     seed(hero.gameObject + gowr::creature, hero.creature);
     seed<Address>(hero.creature + gowr::moveSystem, 0x150000);
     seed(0x150000, hero.moveSystem);
@@ -131,7 +137,7 @@ namespace heimdall {
 ProcessMemory::ProcessMemory(DWORD) : handle_(GetCurrentProcess()), identity_{fixturePid, 1} {}
 ProcessMemory::~ProcessMemory() = default;
 void ProcessMemory::enableWriting() { writable_ = true; }
-bool ProcessMemory::alive() const { return true; }
+bool ProcessMemory::alive() const { return processAlive; }
 Address ProcessMemory::allocate(std::size_t size) { ++allocations; zero(arena, size); return arena; }
 bool ProcessMemory::read(Address address, void* data, std::size_t size) const {
     if (frozen && address == failedRead) { failedRead = 0; return false; }
@@ -179,16 +185,221 @@ void ProcessFreeze::release() {
 struct AppControllerTests {
     static void run(const std::filesystem::path& directory) {
         journalPath = directory / "recovery.bin";
-        const auto controller = [&] {
-            fixture();
+        const auto controller = [&](Address base = gowr::imageBase, DWORD pid = MAXDWORD) {
+            fixture(base); fixturePid = pid;
             RecoveryJournal(journalPath).remove();
+            std::filesystem::remove(directory / "HeimdallReflex.log");
             auto app = std::make_unique<AppController>(directory);
             app->memory_ = std::make_unique<ProcessMemory>(GetCurrentProcessId());
-            app->base_ = gowr::imageBase; app->hero_ = hero;
+            app->base_ = base; app->hero_ = hero;
             app->config_.mode = ParryMode::AutoPerfectParry;
             app->config_.omniDirectional = true;
             return app;
         };
+        constexpr Address relocated = 0x00007ff7a3210000;
+        {
+            auto app = controller(relocated);
+            const auto originals = bytes;
+            app->poll();
+            assert(app->state().conn == ConnectionState::AttachedStandby && !app->state().enabled);
+            assert(!std::filesystem::exists(directory / "HeimdallReflex.log"));
+            app->toggle();
+            assert(app->state().conn == ConnectionState::Armed && app->state().enabled);
+            const auto record = *app->journal_.load();
+            assert(record.imageBase == relocated && slot == relocated + 0x6099640);
+            const auto owner = load<Address>(*app->memory_, slot + 8);
+            assert(owner >= arena && owner < arena + PatchEngine::arenaSize);
+            assert(record.edits.back().address == slot);
+            assert(load<std::uint64_t>(*app->memory_, slot) != 0);
+            app->toggle();
+            assert(app->state().conn == ConnectionState::AttachedStandby && !app->state().enabled);
+            assert(!std::filesystem::exists(journalPath) && !std::filesystem::exists(directory / "HeimdallReflex.log"));
+            for (const auto& [address, value] : originals) assert(bytes.at(address) == value);
+        }
+        {
+            SuspendedReader reader(relocated);
+            reader.instructionPointer(relocated + 0xcac1ab);
+            auto app = controller(relocated, reader.process.dwProcessId);
+            app->poll(); app->toggle();
+            assert(app->state().conn == ConnectionState::Armed);
+            const auto writes = gameWrites;
+            reader.instructionPointer(relocated + 0xcac1a4);
+            app->toggle();
+            assert(app->transaction_ && gameWrites == writes && std::filesystem::exists(journalPath));
+            reader.instructionPointer(relocated + 0xcac1aa);
+            app->poll();
+            assert(app->transaction_ && gameWrites == writes);
+            reader.instructionPointer(relocated + 0xcac1ab);
+            app->poll();
+            assert(app->state().conn == ConnectionState::AttachedStandby && !std::filesystem::exists(journalPath));
+        }
+        std::cout << "PASS ASLR production poll/toggle cycle, relocated slot/journal and both reader interval endpoints\n";
+
+        const auto logLines = [&] {
+            std::ifstream log(directory / "HeimdallReflex.log");
+            std::vector<std::string> lines;
+            for (std::string line; std::getline(log, line);) lines.push_back(line);
+            return lines;
+        };
+        {
+            auto app = controller(relocated);
+            seed<std::uint32_t>(hero.dcb + gowr::moveList + 8, 2100);
+            for (int i = 0; i < 4; ++i) { app->poll(); app->toggle(); }
+            assert(app->state().conn == ConnectionState::WaitingForHero && !app->state().enabled);
+            assert(app->state().statusHeadline == L"等待奎托斯载入" && gameWrites == 0 && allocations == 0);
+            auto lines = logLines();
+            assert(lines.size() == 1 && lines[0].find("hero_unmatched pid=") != std::string::npos &&
+                   lines[0].find("moves=2100 globals=1153") != std::string::npos);
+            seed(hero.dcb + gowr::moveList + 8, gowr::moveCount);
+            app->poll(); assert(app->state().conn == ConnectionState::AttachedStandby && logLines().size() == 1);
+            seed<std::uint32_t>(hero.dcb + gowr::moveList + 8, 2100);
+            app->poll(); assert(logLines().size() == 2); // A successful validation resets deduplication.
+        }
+        {
+            auto app = controller(relocated);
+            seed(relocated + 0x108, gowr::timestamp + 1);
+            for (int i = 0; i < 4; ++i) { app->poll(); app->toggle(); }
+            assert(app->state().conn == ConnectionState::VersionMismatch && !app->state().enabled &&
+                   app->state().detailLine == L"仅支持 GoWR-6685700（详见日志）" && gameWrites == 0 && allocations == 0);
+            const auto lines = logLines();
+            assert(lines.size() == 1 && lines[0].find("base=0x7ff7a3210000 reason=timestamp") != std::string::npos &&
+                   lines[0].find("imgSize=0x69d6000 optBase=0x140000000 anchor=-1") != std::string::npos);
+        }
+        for (const auto field : {relocated, relocated + gowr::anchors[0].rva,
+                                relocated + gowr::player, hero.dcb + gowr::moveList + 8,
+                                move(gowr::knownMoves[0].index) + 0x68}) {
+            auto app = controller(relocated);
+            const auto old = bytes.at(field); bytes.erase(field);
+            app->poll(); app->poll();
+            assert(app->state().conn == ((field == relocated || field == relocated + gowr::anchors[0].rva)
+                ? ConnectionState::WaitingForGame : ConnectionState::WaitingForHero));
+            assert(gameWrites == 0 && allocations == 0 && logLines().empty());
+            bytes[field] = old; app->poll();
+            assert(app->state().conn == ConnectionState::AttachedStandby);
+        }
+        std::cout << "PASS non-Kratos waiting and image mismatch lock switches, deduplicate diagnostics, reset after recovery;\n"
+                     "     transient PE/anchor/player/DCB/name read failures wait and recover without writes\n";
+
+        const auto journalBytes = [&] {
+            std::ifstream input(journalPath, std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+        };
+        for (const auto field : {relocated + gowr::anchors[0].rva, relocated + gowr::player,
+                                hero.dcb + gowr::moveList + 8}) {
+            auto app = controller(relocated);
+            app->poll(); app->toggle();
+            assert(app->state().conn == ConnectionState::Armed);
+            const auto* transaction = app->transaction_.get();
+            const auto savedJournal = journalBytes();
+            const auto writes = gameWrites;
+            unsigned freezes = 0;
+            onFreeze = [&] { ++freezes; };
+            const auto old = bytes.at(field); bytes.erase(field);
+            app->poll(); app->poll();
+            assert(freezes == 0 && gameWrites == writes && app->requested_ &&
+                   app->transaction_.get() == transaction && app->hero_ == hero);
+            assert(app->state().conn == ConnectionState::Armed && app->state().enabled &&
+                   journalBytes() == savedJournal && logLines().empty());
+            bytes[field] = old;
+            app->poll();
+            assert(app->state().conn == ConnectionState::Armed && app->requested_);
+            app->toggle();
+            assert(freezes == 1 && app->state().conn == ConnectionState::AttachedStandby &&
+                   !std::filesystem::exists(journalPath));
+        }
+        for (const auto stage : {0, 1, 2}) {
+            auto app = controller(relocated);
+            app->poll(); app->toggle();
+            const auto writes = gameWrites;
+            const Address trigger = stage == 0 ? relocated + 0x150 : stage == 1
+                ? relocated + gowr::anchors.back().rva : hero.dcb + gowr::moveList;
+            const Address field = stage == 0 ? relocated + gowr::anchors[0].rva : stage == 1
+                ? relocated + gowr::player : hero.dcb + gowr::moveList + 8;
+            unsigned hits = 0, freezes = 0;
+            onFreeze = [&] { ++freezes; };
+            onRead = [&](Address address, std::size_t) {
+                if (address == trigger && !hits) {
+                    ++hits; processAlive = false; bytes.erase(field);
+                }
+            };
+            app->poll();
+            assert(hits == 1 && freezes == 0 && gameWrites == writes && !frozen);
+            assert(!app->memory_ && !app->transaction_ && !app->hero_ && !app->saved_ &&
+                   !app->unpublishedArena_ && !app->requested_ && app->diagnostics_.empty());
+            assert(app->state().conn == ConnectionState::WaitingForGame && !app->state().enabled &&
+                   !std::filesystem::exists(journalPath) && logLines().empty());
+        }
+        {
+            auto app = controller(relocated);
+            app->poll(); app->toggle();
+            unsigned freezes = 0;
+            onFreeze = [&] { ++freezes; };
+            seed<Address>(relocated + gowr::player, 0);
+            app->poll();
+            assert(freezes == 1 && !app->requested_ && !app->transaction_ &&
+                   !std::filesystem::exists(journalPath) && app->state().conn == ConnectionState::WaitingForHero);
+        }
+        std::cout << "PASS Armed read failures preserve request, hero, transaction and journal;\n"
+                     "     image/player/hero exit races clean up without freezing; confirmed unload still rolls back\n";
+
+        for (const auto failure : {0, 1, 2}) {
+            auto app = controller(relocated);
+            const auto known = gowr::knownMoves[1];
+            const Address field = hero.moves + known.index * 8;
+            if (failure == 0) seed<Address>(field, 0);
+            else if (failure == 1) bytes.erase(field);
+            else seed<std::uint64_t>(move(known.index) + 0x68, 0x12345678);
+            app->poll(); app->poll();
+            assert(app->state().conn == ConnectionState::WaitingForHero && gameWrites == 0);
+            const auto lines = logLines();
+            if (failure == 1) assert(lines.empty());
+            else {
+                assert(lines.size() == 1 && lines[0].find("failedMoveIdx=1042") != std::string::npos);
+                if (failure == 0) assert(lines[0].find("reason=move_pointer") != std::string::npos &&
+                                         lines[0].find("nameHash=") == std::string::npos);
+                else assert(lines[0].find("reason=move_name") != std::string::npos &&
+                            lines[0].find("nameHash=0x12345678") != std::string::npos);
+            }
+        }
+        {
+            auto app = controller(relocated);
+            seed(relocated + 0x108, gowr::timestamp + 1);
+            const HANDLE lockedLog = CreateFileW((directory / "HeimdallReflex.log").c_str(),
+                GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            assert(lockedLog != INVALID_HANDLE_VALUE);
+            app->poll(); app->poll();
+            assert(app->state().conn == ConnectionState::VersionMismatch && app->diagnostics_.empty());
+            assert(CloseHandle(lockedLog));
+            app->poll(); app->poll();
+            assert(logLines().size() == 1 && app->diagnostics_.size() == 1);
+        }
+        {
+            auto app = controller(relocated);
+            seed<std::uint32_t>(hero.dcb + gowr::moveList + 8, 2100);
+            app->poll();
+            constexpr Address newDcb = 0x160000;
+            seed(newDcb + gowr::moveList, hero.moves);
+            seed<std::uint32_t>(newDcb + gowr::moveList + 8, 2100);
+            seed(newDcb + gowr::globalBranches + 8, gowr::globalBranchCount);
+            seed(hero.moveSystem + gowr::dcbData, newDcb);
+            app->poll(); app->poll();
+            const auto lines = logLines();
+            assert(app->hero_->dcb == newDcb && lines.size() == 1 && app->diagnostics_.size() == 1 &&
+                   lines[0].find("dcb=0x130000") != std::string::npos);
+        }
+        for (const auto failure : {0, 1, 2}) {
+            auto app = controller(relocated);
+            if (failure == 0) app->base_ = relocated + 1;
+            else if (failure == 1) seed<std::uint16_t>(relocated, 0);
+            else seed<std::uint32_t>(relocated + 0x3c, 0);
+            app->poll();
+            const auto lines = logLines();
+            assert(lines.size() == 1 && lines[0].find(" ts=") == std::string::npos &&
+                   lines[0].find(" imgSize=") == std::string::npos && lines[0].find(" optBase=") == std::string::npos);
+        }
+        std::cout << "PASS second move diagnostics contain only its actual name; log I/O failure retries after unlock,\n"
+                     "     DCB-only changes deduplicate, unread PE fields and transient read diagnostics are omitted\n";
+
         const auto rejects = [&](auto mutate) {
             auto app = controller();
             onFreeze = mutate;
@@ -199,6 +410,7 @@ struct AppControllerTests {
         assert(load<std::uint64_t>(ProcessMemory(GetCurrentProcessId()), slot) == 0xabcdef);
         rejects([] { seed<std::uint32_t>(branch + 0x18, 0x99999999); });
         rejects([] { seed<Address>(gowr::imageBase + gowr::player, 0); });
+        rejects([] { bytes.erase(gowr::imageBase + gowr::player); });
         rejects([] { seed<std::uint16_t>(handleObject + 0x1dc, 0x2345); });
         rejects([] { seed<std::uint32_t>(handleObject + 0x1e8, 0); });
         rejects([] { seed<std::uint64_t>(move(1008) + 0x68, 0); });
@@ -305,7 +517,6 @@ struct AppControllerTests {
             assert(load<std::uint32_t>(*app->memory_, branch + 0x18) == originalWindow);
         };
         throwsAndCleans([] { throw std::runtime_error("freeze constructor failure"); }, "freeze constructor failure", 0);
-        throwsAndCleans([] { bytes.erase(gowr::imageBase + gowr::player); }, "Read failed", 0);
         throwsAndCleans([] { failedRead = branch + 0x18; }, "Read failed", 0);
         throwsAndCleans([] {}, "Patch write failed; original bytes restored", 4, {2});
         std::cout << "PASS freeze/check exceptions and fully restored partial writes clean journal after unfreeze\n";

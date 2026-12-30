@@ -3,6 +3,9 @@
 #include "process_freeze.hpp"
 #include "win32_error.hpp"
 #include <tlhelp32.h>
+#include <fstream>
+#include <sstream>
+#include <string_view>
 
 namespace heimdall {
 namespace {
@@ -31,8 +34,16 @@ DWORD gameProcess(DWORD preferred) {
 Address imageBase(DWORD pid) {
     Snapshot snapshot(TH32CS_SNAPMODULE, pid);
     MODULEENTRY32W module{}; module.dwSize = sizeof(module);
-    if (!Module32FirstW(snapshot.handle, &module)) throw win32Error("Module32FirstW");
-    return reinterpret_cast<Address>(module.modBaseAddr);
+    if (!Module32FirstW(snapshot.handle, &module)) {
+        if (GetLastError() == ERROR_NO_MORE_FILES) return 0;
+        throw win32Error("Module32FirstW");
+    }
+    do {
+        if (_wcsicmp(module.szModule, L"GoWR.exe") == 0)
+            return reinterpret_cast<Address>(module.modBaseAddr);
+    } while (Module32NextW(snapshot.handle, &module));
+    if (GetLastError() != ERROR_NO_MORE_FILES) throw win32Error("Module32NextW");
+    return 0;
 }
 // The only native interval that caches a matching slot handle before loading
 // its owner is cac1a4..cac1aa (including the pending conditional jump).
@@ -60,8 +71,16 @@ bool readersIdle(DWORD pid, Address base) {
 
 AppController::AppController(const std::filesystem::path& directory)
     : store_(directory / "config.ini"), journal_(directory / "recovery.bin"),
-      config_(store_.load()), saved_(journal_.load()) {
+      logPath_(directory / "HeimdallReflex.log"), config_(store_.load()), saved_(journal_.load()) {
     connection(ConnectionState::WaitingForGame);
+}
+
+void AppController::diagnostic(const std::string& key, const std::string& line) {
+    if (diagnostics_.contains(key)) return;
+    std::ofstream log(logPath_, std::ios::app);
+    log << line << '\n';
+    log.flush(); log.close();
+    if (log) diagnostics_.insert(key);
 }
 
 void AppController::connection(ConnectionState value) {
@@ -80,9 +99,9 @@ void AppController::connection(ConnectionState value) {
     case ConnectionState::PrivilegeDenied:
         state_.statusHeadline = L"需要管理员权限"; state_.detailLine = L"请以与游戏相同的权限运行工具"; break;
     case ConnectionState::VersionMismatch:
-        state_.statusHeadline = L"版本不匹配 · 已保护"; state_.detailLine = L"仅支持 GoWR-6685700"; break;
+        state_.statusHeadline = L"版本不匹配 · 已保护"; state_.detailLine = L"仅支持 GoWR-6685700（详见日志）"; break;
     case ConnectionState::WaitingForHero:
-        state_.statusHeadline = L"等待主角载入"; state_.detailLine = L"进入游戏后可开启弹反辅助"; break;
+        state_.statusHeadline = L"等待奎托斯载入"; state_.detailLine = L"当前非奎托斯或动作表未就绪"; break;
     case ConnectionState::AttachedStandby:
         state_.statusHeadline = L"已连接 · 原版判定"; state_.detailLine = L"GoWR-6685700 · F9 开启"; break;
     case ConnectionState::Armed:
@@ -180,36 +199,76 @@ bool AppController::enable() {
     return true;
 }
 
+void AppController::processExited() {
+    transaction_.reset(); memory_.reset(); hero_.reset(); saved_.reset();
+    unpublishedArena_ = 0;
+    requested_ = false; journal_.remove();
+    diagnostics_.clear();
+    connection(ConnectionState::WaitingForGame);
+}
+
+void AppController::waitForRead(ConnectionState waiting) {
+    if (!memory_->alive()) processExited();
+    else if (!transaction_) connection(waiting);
+}
+
 void AppController::poll() {
-    if (memory_ && !memory_->alive()) {
-        transaction_.reset(); memory_.reset(); hero_.reset(); saved_.reset();
-        unpublishedArena_ = 0;
-        requested_ = false; journal_.remove();
-    }
+    if (memory_ && !memory_->alive()) { processExited(); return; }
     if (!memory_) {
         const auto pid = gameProcess(saved_ ? saved_->process.pid : 0);
         if (!pid) { connection(ConnectionState::WaitingForGame); return; }
         try {
             memory_ = std::make_unique<ProcessMemory>(pid);
             base_ = imageBase(pid);
+            if (!base_) { memory_.reset(); connection(ConnectionState::WaitingForGame); return; }
         } catch (const Win32Error& error) {
             memory_.reset();
             if (error.code == ERROR_ACCESS_DENIED) { connection(ConnectionState::PrivilegeDenied); return; }
-            if (error.code == ERROR_INVALID_PARAMETER || error.code == ERROR_PARTIAL_COPY) {
+            if (error.code == ERROR_INVALID_PARAMETER || error.code == ERROR_PARTIAL_COPY ||
+                error.code == ERROR_BAD_LENGTH) {
                 connection(ConnectionState::WaitingForGame); return;
             }
             throw;
         }
     }
-    if (!VersionGuard::matchesImage(*memory_, base_)) { connection(ConnectionState::VersionMismatch); return; }
-    const auto current = VersionGuard::findHero(*memory_, base_);
+    const auto image = VersionGuard::inspectImage(*memory_, base_);
+    if (image.readFailed) { waitForRead(ConnectionState::WaitingForGame); return; }
+    if (!image.matched) {
+        std::ostringstream line;
+        line << "[diag] image_mismatch pid=" << memory_->identity().pid << std::hex
+             << " base=0x" << image.base << " reason=" << image.reason;
+        if (image.headersRead)
+            line << " ts=0x" << image.timestamp << " imgSize=0x" << image.imageSize
+                 << " optBase=0x" << image.optionalImageBase;
+        line << std::dec << " anchor=" << image.failedAnchorIndex;
+        diagnostic(line.str(), line.str());
+        connection(ConnectionState::VersionMismatch);
+        return;
+    }
+    bool heroReadFailed = false;
+    const auto current = VersionGuard::findHero(*memory_, base_, &heroReadFailed);
+    if (heroReadFailed) { waitForRead(ConnectionState::WaitingForHero); return; }
+    const auto hero = current ? VersionGuard::inspectHero(*memory_, *current) : HeroInspection{};
+    if (hero.readFailed) { waitForRead(ConnectionState::WaitingForHero); return; }
     if (hero_ && hero_ != current && transaction_) {
         requested_ = false;
         if (!disable()) return;
     }
     hero_ = current;
     if (!hero_) { connection(ConnectionState::WaitingForHero); return; }
-    if (!VersionGuard::matchesHero(*memory_, *hero_)) { connection(ConnectionState::VersionMismatch); return; }
+    if (!hero.matched) {
+        std::ostringstream key;
+        key << "hero_unmatched pid=" << memory_->identity().pid << " reason=" << hero.reason
+             << " moves=" << hero.moveCount << " globals=" << hero.globalBranchCount
+             << " failedMoveIdx=" << hero.failedMoveIndex;
+        if (std::string_view(hero.reason) == "move_name") key << std::hex << " nameHash=0x" << hero.actualMoveName;
+        std::ostringstream line;
+        line << "[diag] " << key.str() << std::hex << " dcb=0x" << hero.dcb;
+        diagnostic(key.str(), line.str());
+        connection(ConnectionState::WaitingForHero);
+        return;
+    }
+    diagnostics_.clear();
     recover();
     if ((!requested_ || reconfigure_) && transaction_) {
         if (!disable()) { state_.detailLine = L"等待当前命中判定结束"; return; }
