@@ -14,6 +14,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Asset schema checks failed.' }
     & $Python tests/offline_emu/probe_block.py --exe $GameExe -v
     if ($LASTEXITCODE -ne 0) { throw 'Block registration feasibility checks failed.' }
+    & $Python tests/offline_emu/test_parry.py --exe $GameExe --dcb $HeroDcb -v
+    if ($LASTEXITCODE -ne 0) { throw 'Native parry acceptance checks failed.' }
 } finally {
     Pop-Location
 }

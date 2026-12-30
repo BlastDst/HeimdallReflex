@@ -20,6 +20,7 @@ from unicorn.x86_const import (
 
 
 class BlockProbe:
+    INSTRUCTION_LIMIT = 100000
     HEAP = 0x20000000
     STACK = 0x30000000
     STOP = 0x40000000
@@ -77,7 +78,7 @@ class BlockProbe:
         for i, arg in enumerate(args[4:]):
             self.qword(stack + 0x28 + i * 8, arg)
         self.calls.clear()
-        self.emu.emu_start(self.pe.base + rva, self.STOP, count=100000)
+        self.emu.emu_start(self.pe.base + rva, self.STOP, count=self.INSTRUCTION_LIMIT)
         assert self.emu.reg_read(UC_X86_REG_RSP) == stack + 8, "Function did not return"
         return self.emu.reg_read(UC_X86_REG_RAX)
 

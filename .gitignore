@@ -1,5 +1,8 @@
 /build/
 /config.ini
+/recovery.bin
+/recovery.bin.tmp
+/HeimdallReflex.log
 .zig-cache/
 zig-cache/
 __pycache__/

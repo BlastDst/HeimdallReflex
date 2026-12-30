@@ -4,11 +4,20 @@
 
 namespace heimdall {
 
+struct PatchEdit {
+    Address address;
+    std::vector<std::byte> original;
+    std::vector<std::byte> replacement;
+};
+
+enum class PatchState { Original, Applied, Partial, Conflict };
+
 // The caller must stop game execution across commit/rollback. A sequence of
 // WriteProcessMemory calls is not an atomic publication protocol.
 class PatchTransaction {
 public:
     explicit PatchTransaction(IMemoryAccessor& memory) : memory_(memory) {}
+    PatchTransaction(IMemoryAccessor& memory, std::vector<PatchEdit> saved);
     PatchTransaction(const PatchTransaction&) = delete;
     PatchTransaction& operator=(const PatchTransaction&) = delete;
 
@@ -20,11 +29,12 @@ public:
     void rollback();
     [[nodiscard]] bool active() const { return applied_ != 0; }
     [[nodiscard]] std::size_t size() const { return edits_.size(); }
+    [[nodiscard]] std::span<const PatchEdit> snapshot() const { return edits_; }
+    static PatchState inspect(const IMemoryAccessor& memory, std::span<const PatchEdit> edits);
 
 private:
-    struct Edit { Address address; std::vector<std::byte> original, replacement; };
     IMemoryAccessor& memory_;
-    std::vector<Edit> edits_;
+    std::vector<PatchEdit> edits_;
     std::size_t applied_ = 0;
 };
 

@@ -1,0 +1,195 @@
+#include "app_controller.hpp"
+#include "patch_engine.hpp"
+#include "process_freeze.hpp"
+#include "win32_error.hpp"
+#include <tlhelp32.h>
+
+namespace heimdall {
+namespace {
+class Snapshot {
+public:
+    Snapshot(DWORD flags, DWORD pid = 0) : handle(CreateToolhelp32Snapshot(flags, pid)) {
+        if (handle == INVALID_HANDLE_VALUE) throw win32Error("CreateToolhelp32Snapshot");
+    }
+    ~Snapshot() { CloseHandle(handle); }
+    HANDLE handle;
+};
+DWORD gameProcess(DWORD preferred) {
+    Snapshot snapshot(TH32CS_SNAPPROCESS);
+    PROCESSENTRY32W entry{}; entry.dwSize = sizeof(entry);
+    DWORD found = 0;
+    if (!Process32FirstW(snapshot.handle, &entry)) throw win32Error("Process32FirstW");
+    do {
+        if (_wcsicmp(entry.szExeFile, L"GoWR.exe") == 0) {
+            if (entry.th32ProcessID == preferred) return preferred;
+            if (!found) found = entry.th32ProcessID;
+        }
+    } while (Process32NextW(snapshot.handle, &entry));
+    if (GetLastError() != ERROR_NO_MORE_FILES) throw win32Error("Process32NextW");
+    return found;
+}
+Address imageBase(DWORD pid) {
+    Snapshot snapshot(TH32CS_SNAPMODULE, pid);
+    MODULEENTRY32W module{}; module.dwSize = sizeof(module);
+    if (!Module32FirstW(snapshot.handle, &module)) throw win32Error("Module32FirstW");
+    return reinterpret_cast<Address>(module.modBaseAddr);
+}
+// The only native interval that caches a matching slot handle before loading
+// its owner is cac1a4..cac1aa (including the pending conditional jump).
+// A frozen thread in that interval must finish
+// before the handle/owner pair can be removed. Remote objects remain allocated.
+bool readersIdle(DWORD pid, Address base) {
+    Snapshot snapshot(TH32CS_SNAPTHREAD);
+    THREADENTRY32 entry{}; entry.dwSize = sizeof(entry);
+    if (!Thread32First(snapshot.handle, &entry)) throw win32Error("Thread32First");
+    do {
+        if (entry.th32OwnerProcessID != pid) continue;
+        const auto thread = OpenThread(THREAD_GET_CONTEXT, FALSE, entry.th32ThreadID);
+        if (!thread) throw win32Error("OpenThread(context)");
+        CONTEXT context{}; context.ContextFlags = CONTEXT_CONTROL;
+        const auto ok = GetThreadContext(thread, &context);
+        const auto error = GetLastError();
+        CloseHandle(thread);
+        if (!ok) throw win32Error("GetThreadContext", error);
+        if (context.Rip >= base + 0xcac1a4 && context.Rip <= base + 0xcac1aa) return false;
+    } while (Thread32Next(snapshot.handle, &entry));
+    if (GetLastError() != ERROR_NO_MORE_FILES) throw win32Error("Thread32Next");
+    return true;
+}
+}
+
+AppController::AppController(const std::filesystem::path& directory)
+    : store_(directory / "config.ini"), journal_(directory / "recovery.bin"),
+      config_(store_.load()), saved_(journal_.load()) {
+    connection(ConnectionState::WaitingForGame);
+}
+
+void AppController::connection(ConnectionState value) {
+    state_.conn = value;
+    state_.enabled = transaction_ && transaction_->active();
+    state_.hasBackupSnapshot = transaction_ != nullptr;
+    state_.mode = config_.mode;
+    state_.omniDirectional = config_.omniDirectional;
+    state_.soundFeedback = config_.soundFeedback;
+    state_.hotkeyVk = config_.hotkeyVk;
+    state_.hotkeyMods = config_.hotkeyMods;
+    state_.processId = memory_ ? memory_->identity().pid : 0;
+    switch (value) {
+    case ConnectionState::WaitingForGame:
+        state_.statusHeadline = L"等待游戏启动"; state_.detailLine = L"GoWR-6685700 · F9 快速切换"; break;
+    case ConnectionState::PrivilegeDenied:
+        state_.statusHeadline = L"需要管理员权限"; state_.detailLine = L"请以与游戏相同的权限运行工具"; break;
+    case ConnectionState::VersionMismatch:
+        state_.statusHeadline = L"版本不匹配 · 已保护"; state_.detailLine = L"仅支持 GoWR-6685700"; break;
+    case ConnectionState::WaitingForHero:
+        state_.statusHeadline = L"等待主角载入"; state_.detailLine = L"进入游戏后可开启弹反辅助"; break;
+    case ConnectionState::AttachedStandby:
+        state_.statusHeadline = L"已连接 · 原版判定"; state_.detailLine = L"GoWR-6685700 · F9 开启"; break;
+    case ConnectionState::Armed:
+        state_.statusHeadline = L"完美弹反已开启";
+        state_.detailLine = config_.mode == ParryMode::AutoPerfectParry ? L"全自动 · 无需按住 LB/L1" :
+            config_.omniDirectional ? L"举盾必完美 · 全向下次举盾生效" : L"举盾必完美 · 按住 LB/L1"; break;
+    }
+}
+
+void AppController::recover() {
+    if (!saved_) return;
+    if (saved_->process != memory_->identity()) {
+        journal_.remove(); saved_.reset(); return;
+    }
+    if (saved_->imageBase != base_ || saved_->heroDcb != hero_->dcb)
+        throw std::runtime_error("Recovery belongs to an unloaded hero; restart the game before removing recovery.bin");
+    const auto patch = PatchTransaction::inspect(*memory_, saved_->edits);
+    if (patch == PatchState::Conflict) throw std::runtime_error("Game bytes conflict with recovery.bin; snapshot retained");
+    if (patch == PatchState::Original) { journal_.remove(); saved_.reset(); return; }
+    memory_->enableWriting();
+    transaction_ = std::make_unique<PatchTransaction>(*memory_, saved_->edits);
+    config_.mode = saved_->mode;
+    config_.omniDirectional = saved_->omniDirectional;
+    requested_ = patch == PatchState::Applied;
+    if (!requested_) disable();
+    saved_.reset();
+}
+
+bool AppController::disable() {
+    if (!transaction_) return true;
+    ProcessFreeze freeze(memory_->handle());
+    if (!readersIdle(memory_->identity().pid, base_)) return false;
+    if (PatchTransaction::inspect(*memory_, transaction_->snapshot()) == PatchState::Conflict)
+        throw std::runtime_error("Patched fields changed; recovery snapshot retained");
+    transaction_->rollback();
+    journal_.remove();
+    transaction_.reset();
+    return true;
+}
+
+bool AppController::enable() {
+    memory_->enableWriting();
+    ProcessFreeze freeze(memory_->handle());
+    if (!readersIdle(memory_->identity().pid, base_)) return false;
+    const auto current = VersionGuard::findHero(*memory_, base_);
+    if (!current || current != hero_ || !VersionGuard::matchesHero(*memory_, *current)) return false;
+    const auto arena = memory_->allocate(PatchEngine::arenaSize);
+    const auto plan = PatchEngine::prepare(*memory_, base_, *hero_, config_.mode, config_.omniDirectional, arena);
+    if (!memory_->write(arena, plan.data.data(), plan.data.size())) throw memoryError("Write unpublished patch data", arena);
+    auto transaction = std::make_unique<PatchTransaction>(*memory_);
+    for (const auto& edit : plan.edits) transaction->stage(edit.address, edit.replacement);
+    // Flush the undo record before publishing any game-owned pointer or field.
+    journal_.save({memory_->identity(), base_, hero_->dcb, config_.mode, config_.omniDirectional, plan.edits});
+    transaction_ = std::move(transaction);
+    transaction_->commit();
+    return true;
+}
+
+void AppController::poll() {
+    if (memory_ && !memory_->alive()) {
+        transaction_.reset(); memory_.reset(); hero_.reset(); saved_.reset();
+        requested_ = false; journal_.remove();
+    }
+    if (!memory_) {
+        const auto pid = gameProcess(saved_ ? saved_->process.pid : 0);
+        if (!pid) { connection(ConnectionState::WaitingForGame); return; }
+        try {
+            memory_ = std::make_unique<ProcessMemory>(pid);
+            base_ = imageBase(pid);
+        } catch (const Win32Error& error) {
+            memory_.reset();
+            if (error.code == ERROR_ACCESS_DENIED) { connection(ConnectionState::PrivilegeDenied); return; }
+            if (error.code == ERROR_INVALID_PARAMETER || error.code == ERROR_PARTIAL_COPY) {
+                connection(ConnectionState::WaitingForGame); return;
+            }
+            throw;
+        }
+    }
+    if (!VersionGuard::matchesImage(*memory_, base_)) { connection(ConnectionState::VersionMismatch); return; }
+    const auto current = VersionGuard::findHero(*memory_, base_);
+    if (hero_ && hero_ != current && transaction_) {
+        requested_ = false;
+        if (!disable()) return;
+    }
+    hero_ = current;
+    if (!hero_) { connection(ConnectionState::WaitingForHero); return; }
+    if (!VersionGuard::matchesHero(*memory_, *hero_)) { connection(ConnectionState::VersionMismatch); return; }
+    recover();
+    if ((!requested_ || reconfigure_) && transaction_) {
+        if (!disable()) { state_.detailLine = L"等待当前命中判定结束"; return; }
+    }
+    if (requested_ && !transaction_) {
+        if (!enable()) { state_.detailLine = L"等待主角状态稳定"; return; }
+    }
+    reconfigure_ = false;
+    connection(transaction_ ? ConnectionState::Armed : ConnectionState::AttachedStandby);
+}
+
+void AppController::toggle() {
+    if (state_.conn != ConnectionState::AttachedStandby && state_.conn != ConnectionState::Armed) return;
+    requested_ = !requested_;
+    poll();
+}
+void AppController::configure(UserConfig config) {
+    reconfigure_ = transaction_ && (config.mode != config_.mode || config.omniDirectional != config_.omniDirectional);
+    config_ = config; store_.save(config_); poll();
+}
+void AppController::requestStop() { requested_ = false; poll(); }
+
+} // namespace heimdall

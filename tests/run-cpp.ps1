@@ -35,6 +35,12 @@ Push-Location $root
 try {
     Invoke-UnitTest -Name memory_tests `
         -Sources @('src/core/version_guard.cpp', 'src/core/patch_transaction.cpp', 'tests/cpp/memory_tests.cpp')
+    Invoke-UnitTest -Name patch_engine_tests `
+        -Sources @('src/core/patch_engine.cpp', 'src/core/patch_transaction.cpp', 'tests/cpp/patch_engine_tests.cpp')
+    Invoke-UnitTest -Name recovery_tests `
+        -Sources @('src/core/process_memory.cpp', 'src/core/process_freeze.cpp', 'src/core/recovery_journal.cpp', 'src/core/patch_transaction.cpp', 'tests/cpp/recovery_tests.cpp') `
+        -Libraries @('-municode') `
+        -TestArguments @((Join-Path $output 'recovery-test.bin'))
     Invoke-UnitTest -Name config_store_tests `
         -Sources @('src/core/config_store.cpp', 'tests/cpp/config_store_tests.cpp') `
         -TestArguments @((Join-Path $output 'config-test.ini'))

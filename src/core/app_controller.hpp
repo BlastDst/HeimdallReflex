@@ -1,0 +1,38 @@
+#pragma once
+#include "config_store.hpp"
+#include "process_memory.hpp"
+#include "recovery_journal.hpp"
+#include "version_guard.hpp"
+#include <memory>
+
+namespace heimdall {
+
+class AppController {
+public:
+    explicit AppController(const std::filesystem::path& directory);
+    void poll();
+    void toggle();
+    void configure(UserConfig config);
+    void requestStop();
+    [[nodiscard]] const UserConfig& config() const { return config_; }
+    [[nodiscard]] const UiStateSnapshot& state() const { return state_; }
+    [[nodiscard]] bool stopped() const { return !transaction_; }
+private:
+    void connection(ConnectionState state);
+    bool disable();
+    bool enable();
+    void recover();
+    ConfigStore store_;
+    RecoveryJournal journal_;
+    UserConfig config_;
+    UiStateSnapshot state_;
+    std::unique_ptr<ProcessMemory> memory_;
+    std::optional<HeroState> hero_;
+    Address base_ = 0;
+    std::unique_ptr<PatchTransaction> transaction_;
+    std::optional<RecoveryRecord> saved_;
+    bool requested_ = false;
+    bool reconfigure_ = false;
+};
+
+} // namespace heimdall
