@@ -27,6 +27,7 @@ ImageInspection VersionGuard::inspectImage(const IMemoryAccessor& memory, Addres
         !readValue(memory, pe + 8, result.timestamp) || !readValue(memory, pe + 24, magic) ||
         !readValue(memory, pe + 48, result.optionalImageBase) ||
         !readValue(memory, pe + 80, result.imageSize)) return fail("read_headers", true);
+    result.headersRead = true;
     if (signature != 0x4550) return fail("pe_signature");
     if (machine != 0x8664) return fail("machine");
     if (result.timestamp != gowr::timestamp) return fail("timestamp");
@@ -52,15 +53,23 @@ bool VersionGuard::matchesImage(const IMemoryAccessor& memory, Address base) {
     return inspectImage(memory, base).matched;
 }
 
-std::optional<HeroState> VersionGuard::findHero(const IMemoryAccessor& memory, Address base) {
+std::optional<HeroState> VersionGuard::findHero(const IMemoryAccessor& memory, Address base, bool* readFailed) {
+    if (readFailed) *readFailed = false;
+    const auto pointer = [&](Address address, Address& value) {
+        if (!readValue(memory, address, value)) {
+            if (readFailed) *readFailed = true;
+            return false;
+        }
+        return value != 0;
+    };
     HeroState hero{};
     Address system = 0;
-    if (!readValue(memory, base + gowr::player, hero.gameObject) || !hero.gameObject ||
-        !readValue(memory, hero.gameObject + gowr::creature, hero.creature) || !hero.creature ||
-        !readValue(memory, hero.creature + gowr::moveSystem, system) || !system ||
-        !readValue(memory, system, hero.moveSystem) || !hero.moveSystem ||
-        !readValue(memory, hero.moveSystem + gowr::dcbData, hero.dcb) || !hero.dcb ||
-        !readValue(memory, hero.dcb + gowr::moveList, hero.moves) || !hero.moves) return std::nullopt;
+    if (!pointer(base + gowr::player, hero.gameObject) ||
+        !pointer(hero.gameObject + gowr::creature, hero.creature) ||
+        !pointer(hero.creature + gowr::moveSystem, system) ||
+        !pointer(system, hero.moveSystem) ||
+        !pointer(hero.moveSystem + gowr::dcbData, hero.dcb) ||
+        !pointer(hero.dcb + gowr::moveList, hero.moves)) return std::nullopt;
     return hero;
 }
 
@@ -76,11 +85,12 @@ HeroInspection VersionGuard::inspectHero(const IMemoryAccessor& memory, const He
     if (result.globalBranchCount != gowr::globalBranchCount) return fail("global_branch_count");
     for (const auto& known : gowr::knownMoves) {
         Address move = 0;
+        std::uint64_t name = 0;
         result.failedMoveIndex = known.index;
         if (!readValue(memory, hero.moves + known.index * 8, move)) return fail("read_move", true);
         if (!move) return fail("move_pointer");
-        if (!readValue(memory, move + 0x68, result.actualMoveName)) return fail("read_move_name", true);
-        if (result.actualMoveName != known.name) return fail("move_name");
+        if (!readValue(memory, move + 0x68, name)) return fail("read_move_name", true);
+        if (name != known.name) { result.actualMoveName = name; return fail("move_name"); }
     }
     result.failedMoveIndex = -1;
     result.actualMoveName = 0;

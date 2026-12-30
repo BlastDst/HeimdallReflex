@@ -5,6 +5,7 @@
 #include <tlhelp32.h>
 #include <fstream>
 #include <sstream>
+#include <string_view>
 
 namespace heimdall {
 namespace {
@@ -74,10 +75,12 @@ AppController::AppController(const std::filesystem::path& directory)
     connection(ConnectionState::WaitingForGame);
 }
 
-void AppController::diagnostic(const std::string& line) {
-    if (!diagnostics_.insert(line).second) return;
+void AppController::diagnostic(const std::string& key, const std::string& line) {
+    if (diagnostics_.contains(key)) return;
     std::ofstream log(logPath_, std::ios::app);
-    if (!(log << line << '\n')) throw std::runtime_error("Cannot append HeimdallReflex.log diagnostics");
+    log << line << '\n';
+    log.flush(); log.close();
+    if (log) diagnostics_.insert(key);
 }
 
 void AppController::connection(ConnectionState value) {
@@ -196,13 +199,21 @@ bool AppController::enable() {
     return true;
 }
 
+void AppController::processExited() {
+    transaction_.reset(); memory_.reset(); hero_.reset(); saved_.reset();
+    unpublishedArena_ = 0;
+    requested_ = false; journal_.remove();
+    diagnostics_.clear();
+    connection(ConnectionState::WaitingForGame);
+}
+
+void AppController::waitForRead(ConnectionState waiting) {
+    if (!memory_->alive()) processExited();
+    else if (!transaction_) connection(waiting);
+}
+
 void AppController::poll() {
-    if (memory_ && !memory_->alive()) {
-        transaction_.reset(); memory_.reset(); hero_.reset(); saved_.reset();
-        unpublishedArena_ = 0;
-        requested_ = false; journal_.remove();
-        diagnostics_.clear();
-    }
+    if (memory_ && !memory_->alive()) { processExited(); return; }
     if (!memory_) {
         const auto pid = gameProcess(saved_ ? saved_->process.pid : 0);
         if (!pid) { connection(ConnectionState::WaitingForGame); return; }
@@ -221,31 +232,39 @@ void AppController::poll() {
         }
     }
     const auto image = VersionGuard::inspectImage(*memory_, base_);
+    if (image.readFailed) { waitForRead(ConnectionState::WaitingForGame); return; }
     if (!image.matched) {
         std::ostringstream line;
         line << "[diag] image_mismatch pid=" << memory_->identity().pid << std::hex
-             << " base=0x" << image.base << " reason=" << image.reason
-             << " ts=0x" << image.timestamp << " imgSize=0x" << image.imageSize
-             << " optBase=0x" << image.optionalImageBase << std::dec << " anchor=" << image.failedAnchorIndex;
-        diagnostic(line.str());
-        connection(image.readFailed ? ConnectionState::WaitingForGame : ConnectionState::VersionMismatch);
+             << " base=0x" << image.base << " reason=" << image.reason;
+        if (image.headersRead)
+            line << " ts=0x" << image.timestamp << " imgSize=0x" << image.imageSize
+                 << " optBase=0x" << image.optionalImageBase;
+        line << std::dec << " anchor=" << image.failedAnchorIndex;
+        diagnostic(line.str(), line.str());
+        connection(ConnectionState::VersionMismatch);
         return;
     }
-    const auto current = VersionGuard::findHero(*memory_, base_);
+    bool heroReadFailed = false;
+    const auto current = VersionGuard::findHero(*memory_, base_, &heroReadFailed);
+    if (heroReadFailed) { waitForRead(ConnectionState::WaitingForHero); return; }
+    const auto hero = current ? VersionGuard::inspectHero(*memory_, *current) : HeroInspection{};
+    if (hero.readFailed) { waitForRead(ConnectionState::WaitingForHero); return; }
     if (hero_ && hero_ != current && transaction_) {
         requested_ = false;
         if (!disable()) return;
     }
     hero_ = current;
     if (!hero_) { connection(ConnectionState::WaitingForHero); return; }
-    const auto hero = VersionGuard::inspectHero(*memory_, *hero_);
     if (!hero.matched) {
-        std::ostringstream line;
-        line << "[diag] hero_unmatched pid=" << memory_->identity().pid << std::hex
-             << " dcb=0x" << hero.dcb << " reason=" << hero.reason << std::dec
+        std::ostringstream key;
+        key << "hero_unmatched pid=" << memory_->identity().pid << " reason=" << hero.reason
              << " moves=" << hero.moveCount << " globals=" << hero.globalBranchCount
-             << " failedMoveIdx=" << hero.failedMoveIndex << std::hex << " nameHash=0x" << hero.actualMoveName;
-        diagnostic(line.str());
+             << " failedMoveIdx=" << hero.failedMoveIndex;
+        if (std::string_view(hero.reason) == "move_name") key << std::hex << " nameHash=0x" << hero.actualMoveName;
+        std::ostringstream line;
+        line << "[diag] " << key.str() << std::hex << " dcb=0x" << hero.dcb;
+        diagnostic(key.str(), line.str());
         connection(ConnectionState::WaitingForHero);
         return;
     }

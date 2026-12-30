@@ -23,6 +23,7 @@ struct ImageInspection {
     const char* reason = "ok";
     bool matched = false;
     bool readFailed = false;
+    bool headersRead = false;
 };
 
 struct HeroInspection {
@@ -41,7 +42,7 @@ public:
     static ImageInspection inspectImage(const IMemoryAccessor& memory, Address base);
     static HeroInspection inspectHero(const IMemoryAccessor& memory, const HeroState& hero);
     static bool matchesImage(const IMemoryAccessor& memory, Address base);
-    static std::optional<HeroState> findHero(const IMemoryAccessor& memory, Address base);
+    static std::optional<HeroState> findHero(const IMemoryAccessor& memory, Address base, bool* readFailed = nullptr);
     static bool matchesHero(const IMemoryAccessor& memory, const HeroState& hero);
 };
 

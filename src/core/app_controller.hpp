@@ -24,7 +24,9 @@ private:
     bool disable();
     bool enable();
     void recover();
-    void diagnostic(const std::string& line);
+    void processExited();
+    void waitForRead(ConnectionState waiting);
+    void diagnostic(const std::string& key, const std::string& line);
     ConfigStore store_;
     RecoveryJournal journal_;
     std::filesystem::path logPath_;
