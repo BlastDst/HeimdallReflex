@@ -3,8 +3,7 @@
 
 namespace heimdall {
 
-namespace {
-std::pair<PatchState, std::size_t> inspectPrefix(const IMemoryAccessor& memory, std::span<const PatchEdit> edits) {
+PatchInspection PatchTransaction::inspectPrefix(const IMemoryAccessor& memory, std::span<const PatchEdit> edits) {
     bool ended = false;
     std::size_t touched = 0;
     for (std::size_t index = 0; index < edits.size(); ++index) {
@@ -24,10 +23,9 @@ std::pair<PatchState, std::size_t> inspectPrefix(const IMemoryAccessor& memory, 
     if (!ended) return {PatchState::Applied, touched};
     return {PatchState::Partial, touched};
 }
-}
 
 PatchState PatchTransaction::inspect(const IMemoryAccessor& memory, std::span<const PatchEdit> edits) {
-    return inspectPrefix(memory, edits).first;
+    return inspectPrefix(memory, edits).state;
 }
 
 PatchTransaction::PatchTransaction(IMemoryAccessor& memory, std::vector<PatchEdit> saved)

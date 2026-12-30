@@ -46,9 +46,10 @@ struct PointerList {
 };
 
 PointerList pointerList(const IMemoryAccessor& memory, Address header, std::uint32_t maximum) {
-    const auto count = load<std::uint32_t>(memory, header + 8);
+    const auto bytes = readBytes(memory, header, sizeof(Address) + sizeof(std::uint32_t));
+    const auto list = get<Address>(bytes, 0);
+    const auto count = get<std::uint32_t>(bytes, 8);
     if (count > maximum) throw memoryError("Unexpected DCB list length", header);
-    const auto list = load<Address>(memory, header);
     std::vector<Address> result(count);
     if (count && !memory.read(list, result.data(), count * sizeof(Address))) throw memoryError("Read DCB list", list);
     return {list, std::move(result)};
@@ -113,6 +114,7 @@ PreparedPatch PatchEngine::prepare(IMemoryAccessor& memory, Address imageBase, c
     std::vector<Address> globalCopies;
     std::vector<PatchEdit> activations;
     std::optional<std::uint64_t> handle;
+    std::vector<std::pair<Address, std::uint32_t>> listCounts;
     for (const auto branch : branches) {
         const auto target = load<Address>(memory, branch);
         const auto nativeExpression = load<Address>(memory, branch + 8);
@@ -160,6 +162,7 @@ PreparedPatch PatchEngine::prepare(IMemoryAccessor& memory, Address imageBase, c
             const auto field = move(index) + 0x20;
             auto actions = pointerList(memory, field, 256);
             if (actions.items.empty()) throw std::runtime_error("Native guard raise has no actions");
+            listCounts.emplace_back(field + 8, static_cast<std::uint32_t>(actions.items.size()));
             const std::array children{actions.items.front(), blockAddress};
             const auto childrenAddress = arena.append(std::as_bytes(std::span(children)));
             auto container = nativeContainer;
@@ -221,11 +224,13 @@ PreparedPatch PatchEngine::prepare(IMemoryAccessor& memory, Address imageBase, c
     const auto edits = transaction.snapshot();
     std::vector<PatchEdit> result(edits.begin(), edits.end());
     result.insert(result.end(), activations.begin(), activations.end());
-    return {arenaBase, std::move(arena.data), std::move(result), handle};
+    return {arenaBase, std::move(arena.data), std::move(result), handle, std::move(listCounts)};
 }
 
 bool PatchEngine::matchesContext(const IMemoryAccessor& memory, Address imageBase,
                                 const HeroState& hero, const PreparedPatch& plan) {
+    for (const auto& [field, count] : plan.listCounts)
+        if (load<std::uint32_t>(memory, field) != count) return false;
     return VersionGuard::findHero(memory, imageBase) == hero && VersionGuard::matchesHero(memory, hero) &&
            (!plan.playerHandle || playerHandle(memory, hero) == plan.playerHandle);
 }

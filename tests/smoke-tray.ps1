@@ -111,11 +111,21 @@ try {
         if (($rect.right - $rect.left) -ne (312 * $dpi / 96) -or
             ($rect.bottom - $rect.top) -ne (376 * $dpi / 96)) { throw "Wrong flyout dimensions at $dpi DPI" }
         $work = [Win32Smoke]::WorkArea($window)
-        $margin = 10 * $dpi / 96
-        if ($rect.left -lt $work.left + $margin -or $rect.top -lt $work.top + $margin -or
-            $rect.left -gt [Math]::Max($work.left + $margin, $work.right - 312 * $dpi / 96 - $margin) -or
-            $rect.top -gt [Math]::Max($work.top + $margin, $work.bottom - 376 * $dpi / 96 - $margin)) {
+        $margin = [int][Math]::Round(10 * $dpi / 96, [MidpointRounding]::AwayFromZero)
+        $width = $rect.right - $rect.left
+        $height = $rect.bottom - $rect.top
+        if ($rect.left -lt $work.left -or $rect.top -lt $work.top -or
+            (($work.right - $work.left) -ge $width -and $rect.right -gt $work.right) -or
+            (($work.bottom - $work.top) -ge $height -and $rect.bottom -gt $work.bottom)) {
             throw "Flyout was not clamped to work area at $dpi DPI"
+        }
+        if (($work.right - $work.left) -ge $width + 2 * $margin -and
+            ($rect.left -lt $work.left + $margin -or $rect.right -gt $work.right - $margin)) {
+            throw "Wrong horizontal margin at $dpi DPI"
+        }
+        if (($work.bottom - $work.top) -ge $height + 2 * $margin -and
+            ($rect.top -lt $work.top + $margin -or $rect.bottom -gt $work.bottom - $margin)) {
+            throw "Wrong vertical margin at $dpi DPI"
         }
     }
     Write-Host 'PASS WM_DPICHANGED dimensions and off-screen suggestion clamping at 96/120/144/192 DPI'

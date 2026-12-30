@@ -20,9 +20,11 @@ unsigned windowDpi(HWND window) {
     return dpi ? dpi : 96;
 }
 POINT clampToWorkArea(POINT point, int width, int height, const RECT& work, int margin) {
-    const auto left = work.left + margin, top = work.top + margin;
-    point.x = std::clamp(point.x, left, std::max(left, work.right - width - margin));
-    point.y = std::clamp(point.y, top, std::max(top, work.bottom - height - margin));
+    const auto xMargin = std::min<LONG>(margin, std::max<LONG>(0, work.right - work.left - width) / 2);
+    const auto yMargin = std::min<LONG>(margin, std::max<LONG>(0, work.bottom - work.top - height) / 2);
+    const auto left = work.left + xMargin, top = work.top + yMargin;
+    point.x = std::clamp(point.x, left, std::max(left, work.right - width - xMargin));
+    point.y = std::clamp(point.y, top, std::max(top, work.bottom - height - yMargin));
     return point;
 }
 DWORD WINAPI playTone(void* value) {

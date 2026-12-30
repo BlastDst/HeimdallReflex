@@ -99,15 +99,29 @@ void AppController::recover() {
     }
     if (saved_->imageBase != base_ || saved_->heroDcb != hero_->dcb)
         throw std::runtime_error("Recovery belongs to an unloaded hero; restart the game before removing recovery.bin");
-    const auto patch = PatchTransaction::inspect(*memory_, saved_->edits);
-    if (patch == PatchState::Conflict) throw std::runtime_error("Game bytes conflict with recovery.bin; snapshot retained");
-    if (patch == PatchState::Original) { journal_.remove(); saved_.reset(); return; }
     memory_->enableWriting();
-    transaction_ = std::make_unique<PatchTransaction>(*memory_, saved_->edits);
-    config_.mode = saved_->mode;
-    config_.omniDirectional = saved_->omniDirectional;
-    requested_ = patch == PatchState::Applied;
-    if (!requested_) disable();
+    bool removeRecord = false;
+    {
+        ProcessFreeze freeze(memory_->handle());
+        const auto patch = PatchTransaction::inspectPrefix(*memory_, saved_->edits);
+        if (patch.state == PatchState::Conflict) {
+            freeze.release();
+            throw std::runtime_error("Game bytes conflict with recovery.bin; snapshot retained");
+        }
+        requested_ = patch.state == PatchState::Applied;
+        if (patch.state == PatchState::Original) removeRecord = true;
+        else {
+            transaction_ = std::make_unique<PatchTransaction>(*memory_, saved_->edits, patch.touched);
+            config_.mode = saved_->mode;
+            config_.omniDirectional = saved_->omniDirectional;
+            if (!requested_ && readersIdle(memory_->identity().pid, base_)) {
+                transaction_->rollback();
+                removeRecord = true;
+            }
+        }
+        freeze.release();
+    }
+    if (removeRecord) { journal_.remove(); transaction_.reset(); }
     saved_.reset();
 }
 
@@ -115,9 +129,12 @@ bool AppController::disable() {
     if (!transaction_) return true;
     {
         ProcessFreeze freeze(memory_->handle());
-        if (!readersIdle(memory_->identity().pid, base_)) { freeze.release(); return false; }
-        if (PatchTransaction::inspect(*memory_, transaction_->snapshot()) == PatchState::Conflict)
+        const auto patch = PatchTransaction::inspectPrefix(*memory_, transaction_->snapshot());
+        if (patch.state == PatchState::Conflict || patch.touched != transaction_->applied()) {
+            freeze.release();
             throw std::runtime_error("Patched fields changed; recovery snapshot retained");
+        }
+        if (!readersIdle(memory_->identity().pid, base_)) { freeze.release(); return false; }
         transaction_->rollback();
         freeze.release();
     }

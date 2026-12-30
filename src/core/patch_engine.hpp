@@ -2,6 +2,7 @@
 #include "patch_transaction.hpp"
 #include "types.hpp"
 #include "version_guard.hpp"
+#include <utility>
 
 namespace heimdall {
 
@@ -10,6 +11,7 @@ struct PreparedPatch {
     std::vector<std::byte> data;
     std::vector<PatchEdit> edits;
     std::optional<std::uint64_t> playerHandle;
+    std::vector<std::pair<Address, std::uint32_t>> listCounts;
 };
 
 class PatchEngine {
