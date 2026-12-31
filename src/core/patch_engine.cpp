@@ -30,15 +30,6 @@ private:
     Address base_;
 };
 
-std::optional<std::uint64_t> playerHandle(const IMemoryAccessor& memory, const HeroState& hero) {
-    const auto object = load<Address>(memory, hero.creature + 8);
-    const auto flags = load<std::uint32_t>(memory, object + 0x1e8);
-    if (!(flags & (1u << 25)) || (load<std::uint32_t>(memory, object + 0x1ec) & (1u << 18)))
-        return std::nullopt;
-    return (load<std::uint16_t>(memory, object + 0x1de) << 18) |
-           (load<std::uint16_t>(memory, object + 0x1dc) << 1) | 1 |
-           ((flags & (1u << 27)) ? 0x20000u : 0);
-}
 
 struct PointerList {
     Address pointer;
@@ -95,6 +86,16 @@ std::vector<std::byte> expression(const IMemoryAccessor& memory, Address source,
     std::memcpy(result.data() + 8 + values.size() * 8, ops.data(), ops.size() * 2);
     return result;
 }
+}
+
+std::optional<std::uint64_t> PatchEngine::playerHandle(const IMemoryAccessor& memory, const HeroState& hero) {
+    const auto object = load<Address>(memory, hero.creature + 8);
+    const auto flags = load<std::uint32_t>(memory, object + 0x1e8);
+    if (!(flags & (1u << 25)) || (load<std::uint32_t>(memory, object + 0x1ec) & (1u << 18)))
+        return std::nullopt;
+    return (load<std::uint16_t>(memory, object + 0x1de) << 18) |
+           (load<std::uint16_t>(memory, object + 0x1dc) << 1) | 1 |
+           ((flags & (1u << 27)) ? 0x20000u : 0);
 }
 
 PreparedPatch PatchEngine::prepare(IMemoryAccessor& memory, Address imageBase, const HeroState& hero,

@@ -24,7 +24,10 @@ std::set<std::size_t> failedWrites;
 std::vector<std::size_t> failedWriteHits;
 std::vector<std::uint32_t> failedWindowValues;
 std::vector<Address> writeAddresses;
-std::set<Address> forbiddenReads;
+std::map<Address, std::size_t> forbiddenReads;
+Address allowedDcbProbe;
+bool failArenaWrite;
+unsigned arenaWriteFailures;
 std::size_t gameWrites, allocations;
 DWORD fixturePid = MAXDWORD;
 Address failedRead;
@@ -75,7 +78,7 @@ struct SuspendedReader {
 void fixture(Address base = gowr::imageBase) {
     bytes.clear(); onFreeze = {}; onRead = {}; onArenaWritten = {}; failedWrites.clear();
     failedWriteHits.clear(); failedWindowValues.clear(); writeAddresses.clear(); fixturePid = MAXDWORD;
-    forbiddenReads.clear();
+    forbiddenReads.clear(); allowedDcbProbe = 0; failArenaWrite = false; arenaWriteFailures = 0;
     gameWrites = allocations = 0; failedRead = 0; frozen = false; processAlive = true;
     slot = base + gowr::globalBlockSlots;
     seed<std::uint16_t>(base, 0x5a4d);
@@ -145,7 +148,9 @@ Address ProcessMemory::allocate(std::size_t size) {
     zero(address, size); return address;
 }
 bool ProcessMemory::read(Address address, void* data, std::size_t size) const {
-    assert(!forbiddenReads.contains(address));
+    for (const auto& [start, length] : forbiddenReads)
+        assert(address + size <= start || start + length <= address ||
+               (address == allowedDcbProbe && size == sizeof(Address)));
     if (frozen && address == failedRead) { failedRead = 0; return false; }
     auto* out = static_cast<std::byte*>(data);
     for (std::size_t i = 0; i < size; ++i) {
@@ -160,6 +165,11 @@ bool ProcessMemory::read(Address address, void* data, std::size_t size) const {
 bool ProcessMemory::write(Address address, const void* data, std::size_t size) {
     assert(writable_);
     if (!frozen && address >= arena && address < arena + allocations * PatchEngine::arenaSize) {
+        if (failArenaWrite) {
+            ++arenaWriteFailures;
+            if (onArenaWritten) onArenaWritten();
+            return false;
+        }
         assert(!frozen); seed(address, data, size);
         if (onArenaWritten) onArenaWritten();
         return true;
@@ -342,11 +352,11 @@ struct AppControllerTests {
             onFreeze = [&] { ++freezes; };
             seed<Address>(relocated + gowr::player, 0);
             app->poll();
-            assert(freezes == 1 && app->requested_ && !app->transaction_ && app->state().pendingEnable &&
-                   !std::filesystem::exists(journalPath) && app->state().conn == ConnectionState::WaitingForHero);
+            assert(freezes == 0 && app->requested_ && app->transaction_ && app->state().pendingEnable &&
+                   std::filesystem::exists(journalPath) && app->state().conn == ConnectionState::WaitingForHero);
         }
         std::cout << "PASS Armed read failures preserve request, hero, transaction and journal;\n"
-                     "     image/player/hero exit races clean up without freezing; confirmed unload still rolls back\n";
+                     "     image/player/hero exit races clean up without freezing; readable hidden DCB retains its transaction\n";
 
         for (const auto failure : {0, 1, 2}) {
             auto app = controller(relocated);
@@ -525,8 +535,10 @@ struct AppControllerTests {
         throwsAndCleans([] { throw std::runtime_error("freeze constructor failure"); }, "freeze constructor failure", 0);
         {
             auto app = controller();
-            onFreeze = [] { failedRead = branch + 0x18; };
+            unsigned hits = 0;
+            onFreeze = [&] { ++hits; failedRead = branch + 0x18; };
             assert(!app->enable() && !frozen && gameWrites == 0 && !std::filesystem::exists(journalPath));
+            assert(hits == 1 && failedRead == 0);
         }
         throwsAndCleans([] {}, "Patch write failed; original bytes restored", 4, {2});
         std::cout << "PASS freeze/check exceptions and fully restored partial writes clean journal after unfreeze\n";
@@ -698,10 +710,12 @@ struct AppControllerTests {
                 if (edit.address >= slot && edit.address < slot + 512) continue;
                 if (edit.original == std::vector<std::byte>(8) &&
                     edit.replacement == std::vector<std::byte>(8, std::byte{0xff})) continue;
-                forbiddenReads.insert(edit.address);
+                forbiddenReads[edit.address] = edit.original.size();
                 for (std::size_t i = 0; i < edit.original.size(); ++i) bytes.erase(edit.address + i);
             }
             for (unsigned i = 0; i < 12; ++i) bytes.erase(hero.dcb + gowr::moveList + i);
+            allowedDcbProbe = hero.dcb + gowr::moveList;
+            forbiddenReads[allowedDcbProbe] = 12;
             seed<Address>(record.imageBase + gowr::player, 0);
             gameWrites = 0; writeAddresses.clear();
         };
@@ -870,6 +884,125 @@ struct AppControllerTests {
             assert(app->state().conn == (exited ? ConnectionState::WaitingForGame : ConnectionState::AttachedStandby));
         }
         std::cout << "PASS busy native reader delays retirement; prepare read failure waits, target exit cleans up without publication\n";
+        for (const int action : {0, 1, 2}) {
+            auto app = controller(relocated); const auto originals = bytes;
+            app->poll(); app->toggle(); const auto record = *app->journal_.load();
+            const auto transaction = app->transaction_.get();
+            const auto journal = journalBytes();
+            unsigned freezes = 0; onFreeze = [&] { ++freezes; };
+            gameWrites = 0; writeAddresses.clear();
+            seed<Address>(relocated + gowr::player, 0); app->poll(); app->poll();
+            assert(freezes == 0 && gameWrites == 0 && app->transaction_.get() == transaction &&
+                   journalBytes() == journal && app->requested_ && app->state().pendingEnable &&
+                   app->hero_ == hero && app->state().conn == ConnectionState::WaitingForHero);
+            if (action == 0) {
+                seed(relocated + gowr::player, hero.gameObject); app->poll();
+                assert(gameWrites == 0 && freezes == 0 && allocations == 1 &&
+                       app->transaction_.get() == transaction && app->state().conn == ConnectionState::Armed);
+                app->toggle();
+            } else if (action == 1) app->toggle(); else app->requestStop();
+            assert(freezes == 1 && gameWrites == record.edits.size() && !app->transaction_ &&
+                   !app->requested_ && !app->state().pendingEnable && !std::filesystem::exists(journalPath));
+            for (std::size_t i = 0; i < record.edits.size(); ++i)
+                assert(writeAddresses[i] == record.edits[record.edits.size() - 1 - i].address);
+            for (const auto& [address, value] : originals) {
+                if (action && address >= relocated + gowr::player && address < relocated + gowr::player + 8) continue;
+                assert(bytes.at(address) == value);
+            }
+        }
+        std::cout << "PASS hidden live DCB retains complete transaction/journal; same DCB resumes without publication; cancel/stop restore all fields\n";
+        for (const Address readField : {slot, relocated + gowr::player, hero.dcb + gowr::moveList + 8})
+        for (const bool restart : {false, true}) {
+            auto app = controller(relocated); const auto originals = bytes;
+            app->poll(); app->toggle(); const auto record = *app->journal_.load();
+            const auto journal = journalBytes();
+            if (restart) { app.reset(); app = reopenedAt(relocated); }
+            gameWrites = 0; writeAddresses.clear(); unsigned hits = 0;
+            onFreeze = [&] { if (++hits == 1) failedRead = readField; };
+            if (restart) app->poll(); else app->requestStop();
+            assert(hits == 1 && failedRead == 0 && !frozen && gameWrites == 0 &&
+                   journalBytes() == journal && (restart ? app->saved_.has_value() : app->transaction_ != nullptr));
+            onFreeze = {};
+            app->poll();
+            if (restart) {
+                assert(app->state().conn == ConnectionState::Armed && app->boundHandle_ == 0x1c2469 &&
+                       !app->saved_ && gameWrites == 0);
+                app->toggle();
+            }
+            assert(!std::filesystem::exists(journalPath) && !app->transaction_ && gameWrites == record.edits.size());
+            for (const auto& [address, value] : originals) assert(bytes.at(address) == value);
+        }
+        std::cout << "PASS live slot read failure during disable/recover keeps full journal and retries complete restoration\n";
+        {
+            auto app = controller(relocated); app->poll(); app->toggle();
+            const auto record = *app->journal_.load(); unload(record);
+            seed<std::uint64_t>(slot, 0x1c0069);
+            const auto owner = load<Address>(*app->memory_, slot + 8);
+            app->poll();
+            assert(gameWrites == 0 && load<std::uint64_t>(*app->memory_, slot) == 0x1c0069 &&
+                   load<Address>(*app->memory_, slot + 8) == owner && !std::filesystem::exists(journalPath));
+            assert(logLines().size() == 1 && logLines()[0].find("retire_conflict") != std::string::npos);
+        }
+        for (const bool restart : {false, true}) {
+            auto app = controller(relocated); app->poll(); app->toggle();
+            const auto old = *app->journal_.load();
+            if (restart) { app.reset(); app = reopenedAt(relocated); }
+            seed<std::uint16_t>(handleObject + 0x1dc, 0x5678);
+            gameWrites = 0; writeAddresses.clear(); app->poll();
+            const auto handle = (7u << 18) | (0x5678u << 1) | 1;
+            assert(app->hero_ == hero && app->state().conn == ConnectionState::Armed &&
+                   app->boundHandle_ == handle && load<std::uint64_t>(*app->memory_, slot) == handle &&
+                   gameWrites == old.edits.size() * 2 && allocations == 2);
+            for (std::size_t i = 0; i < old.edits.size(); ++i)
+                assert(writeAddresses[i] == old.edits[old.edits.size() - 1 - i].address);
+            const auto next = *app->journal_.load();
+            std::uint64_t savedHandle; std::memcpy(&savedHandle, next.edits.back().replacement.data(), 8);
+            assert(savedHandle == handle); app->toggle();
+        }
+        std::cout << "PASS noncontiguous foreign handle preserves owner; handle-only changes rebind live and recovered transactions\n";
+        for (const bool exited : {false, true}) {
+            auto app = controller(relocated); app->poll();
+            failArenaWrite = true;
+            onArenaWritten = [&] { processAlive = !exited; };
+            bool caught = false;
+            try { app->toggle(); }
+            catch (const std::runtime_error& error) {
+                caught = std::string(error.what()) == memoryError("Write unpublished patch data", arena).what();
+            }
+            assert(caught == !exited && arenaWriteFailures == 1 && gameWrites == 0 && !frozen &&
+                   !app->transaction_ && !std::filesystem::exists(journalPath));
+            if (exited) assert(!app->memory_ && app->state().conn == ConnectionState::WaitingForGame);
+        }
+        for (const int action : {0, 1, 2, 3}) {
+            auto app = controller(relocated); app->poll();
+            if (action) app->toggle();
+            if (action == 2) { app.reset(); app = reopenedAt(relocated); }
+            if (action == 3) unload(*app->journal_.load());
+            gameWrites = 0; unsigned hits = 0;
+            onFreeze = [&] { ++hits; processAlive = false; throw std::runtime_error("target exited at freeze"); };
+            if (action == 0) app->toggle(); else if (action == 1) app->requestStop(); else app->poll();
+            assert(hits == 1 && gameWrites == 0 && !frozen && !app->memory_ && !app->transaction_ &&
+                   !app->saved_ && !std::filesystem::exists(journalPath) &&
+                   app->state().conn == ConnectionState::WaitingForGame);
+        }
+        {
+            auto app = controller(relocated); app->config_.mode = ParryMode::AlwaysPerfectOnBlock;
+            app->config_.omniDirectional = false; app->poll(); app->toggle();
+            unload(*app->journal_.load()); unsigned hits = 0; onFreeze = [&] { ++hits; };
+            app->poll();
+            assert(hits == 0 && gameWrites == 0 && !app->transaction_ && !std::filesystem::exists(journalPath));
+        }
+        {
+            SuspendedReader reader(relocated); reader.instructionPointer(relocated + 0xcac1ab);
+            auto app = controller(relocated, reader.process.dwProcessId); app->poll(); app->toggle();
+            unload(*app->journal_.load()); reader.instructionPointer(relocated + 0xcac1a4); app->poll();
+            assert(app->state().pendingEnable && app->transaction_ &&
+                   app->state().detailLine == L"等待当前命中判定结束");
+            bytes.erase(relocated + gowr::player); app->requestStop();
+            assert(!app->state().pendingEnable && !app->requested_ && app->transaction_ &&
+                   std::filesystem::exists(journalPath));
+        }
+        std::cout << "PASS live arena write failure surfaces address; dead target/freeze races clean up; empty retirement skips freeze; cancellation snapshot updates\n";
         RecoveryJournal(journalPath).remove();
     }
 };

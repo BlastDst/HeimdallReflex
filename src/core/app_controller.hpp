@@ -39,6 +39,7 @@ private:
     Address base_ = 0;
     Address unpublishedArena_ = 0;
     std::unique_ptr<PatchTransaction> transaction_;
+    std::optional<std::uint64_t> boundHandle_;
     std::optional<RecoveryRecord> saved_;
     bool requested_ = false;
     bool reconfigure_ = false;

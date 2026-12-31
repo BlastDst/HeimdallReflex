@@ -87,6 +87,16 @@ int main() {
             expect(pixel(156, 0) == (snapshot.enabled ? heimdall::theme::gold : heimdall::theme::borderIdle),
                    "Flyout outer border reflects enabled state");
         }
+        snapshot.conn = ConnectionState::WaitingForHero;
+        snapshot.enabled = false;
+        for (const bool pending : {true, false}) {
+            snapshot.pendingEnable = pending;
+            target->BeginDraw(); panel.draw(*target.Get(), snapshot);
+            expect(SUCCEEDED(target->EndDraw()), "Draw pending/cancelled switch");
+            GdiFlush();
+            expect(pixel(269, 83) == (pending ? heimdall::theme::gold : 0x303849),
+                   "Pending automatic enable and cancellation change switch pixels");
+        }
         target.Reset();
         SelectObject(dc, original);
         DeleteObject(bitmap);

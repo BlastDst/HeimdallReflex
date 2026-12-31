@@ -13,8 +13,18 @@ PatchInspection PatchTransaction::inspectPrefix(const IMemoryAccessor& memory, s
         if (ended) return {PatchState::Conflict, 0};
         // Forward commit and reverse rollback can only leave one touched
         // prefix, with at most one partially copied field at its boundary.
-        for (std::size_t i = 0; i < bytes.size(); ++i) {
-            if (bytes[i] != edit.original[i] && bytes[i] != edit.replacement[i]) return {PatchState::Conflict, 0};
+        if (bytes != edit.replacement) {
+            bool contiguous = false;
+            for (std::size_t cut = 1; cut < bytes.size(); ++cut) {
+                const auto matches = [&](const auto& prefix, const auto& suffix) {
+                    return std::equal(bytes.begin(), bytes.begin() + cut, prefix.begin()) &&
+                           std::equal(bytes.begin() + cut, bytes.end(), suffix.begin() + cut);
+                };
+                if (matches(edit.replacement, edit.original) || matches(edit.original, edit.replacement)) {
+                    contiguous = true; break;
+                }
+            }
+            if (!contiguous) return {PatchState::Conflict, 0};
         }
         touched = index + 1;
         if (bytes != edit.replacement) ended = true;

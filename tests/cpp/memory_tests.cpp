@@ -272,6 +272,19 @@ int main() {
     checkRecovery({mixed(0), before[1], before[2]}, PatchState::Partial, 1);
     checkRecovery({after[0], mixed(1), before[2]}, PatchState::Partial, 2);
     checkRecovery({after[0], after[1], mixed(2)}, PatchState::Partial, 3);
+    const auto reverseMixed = (before[0] & 0xffffu) | (after[0] & 0xffff0000u);
+    checkRecovery({reverseMixed, before[1], before[2]}, PatchState::Partial, 1);
+    checkRecovery({(after[0] & 0x00ff00ffu) | (before[0] & 0xff00ff00u), before[1], before[2]},
+                  PatchState::Conflict, 0);
+    {
+        Memory memory; memory.seed<std::uint64_t>(0x800, 0);
+        PatchTransaction plan(memory); plan.stageValue<std::uint64_t>(0x800, 0x1c2469);
+        const auto span = plan.snapshot(); const std::vector<PatchEdit> edits(span.begin(), span.end());
+        memory.seed<std::uint64_t>(0x800, 0x1c0069);
+        assert(PatchTransaction::inspectPrefix(memory, edits).state == PatchState::Conflict);
+        mustThrow([&] { PatchTransaction recovered(memory, edits); });
+        assert(memory.writes == 0 && load<std::uint64_t>(memory, 0x800) == 0x1c0069);
+    }
     std::cout << "PASS recovery rejects last-only, gaps, multiple mixed fields and alien bytes without writes;\n"
                  "     valid complete/mixed prefixes restore only touched fields in reverse order\n";
 }

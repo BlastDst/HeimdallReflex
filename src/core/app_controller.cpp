@@ -7,6 +7,8 @@
 #include <fstream>
 #include <sstream>
 #include <string_view>
+#include <algorithm>
+#include <cstring>
 
 namespace heimdall {
 namespace {
@@ -76,6 +78,17 @@ bool readersIdle(DWORD pid, Address base) {
     if (GetLastError() != ERROR_NO_MORE_FILES) throw win32Error("Thread32Next");
     return true;
 }
+
+enum class HiddenHero { Present, Unloaded, ReadFailed };
+HiddenHero probeHiddenHero(const IMemoryAccessor& memory, Address dcb) {
+    Address moves;
+    // Only probe the DCB header while the player is hidden; never touch old edits.
+    if (!memory.read(dcb + gowr::moveList, &moves, sizeof(moves))) return HiddenHero::Unloaded;
+    HeroState candidate{}; candidate.dcb = dcb; candidate.moves = moves;
+    const auto hero = VersionGuard::inspectHero(memory, candidate);
+    if (hero.readFailed) return HiddenHero::ReadFailed;
+    return hero.matched ? HiddenHero::Present : HiddenHero::Unloaded;
+}
 }
 
 AppController::AppController(const std::filesystem::path& directory)
@@ -126,15 +139,23 @@ bool AppController::retireUnloadedHero(std::span<const PatchEdit> edits) {
     if (!memory_->alive()) { processExited(); return true; }
     std::vector<PatchEdit> slots, activation;
     const auto firstSlot = base_ + gowr::globalBlockSlots;
+    const auto inSlots = [&](Address address) {
+        return address >= firstSlot && address < firstSlot + gowr::globalBlockSlotCount * 16;
+    };
     for (const auto& edit : edits)
-        if (edit.address >= firstSlot && edit.address < firstSlot + gowr::globalBlockSlotCount * 16)
+        if (inSlots(edit.address))
             slots.push_back(edit);
     // PatchEngine appends the manual omni activation last, after all DCB edits.
     // Its zero -> UINT64_MAX mask is unchanged in the on-disk journal format.
     if (!edits.empty()) {
         const auto& last = edits.back();
-        if (last.original == std::vector<std::byte>(8) &&
-            last.replacement == std::vector<std::byte>(8, std::byte{0xff})) activation.push_back(last);
+        if (!inSlots(last.address) && last.original.size() == 8 && last.replacement.size() == 8 &&
+            std::ranges::all_of(last.original, [](auto b) { return b == std::byte{}; }) &&
+            std::ranges::all_of(last.replacement, [](auto b) { return b == std::byte{0xff}; }))
+            activation.push_back(last);
+    }
+    if (slots.empty() && activation.empty()) {
+        journal_.remove(); transaction_.reset(); boundHandle_.reset(); return true;
     }
     std::vector<std::string> notices;
     try {
@@ -158,7 +179,7 @@ bool AppController::retireUnloadedHero(std::span<const PatchEdit> edits) {
         };
         restore(slots); restore(activation);
         freeze.release();
-    } catch (const Win32Error&) {
+    } catch (const std::runtime_error&) {
         if (!memory_->alive()) { processExited(); return true; }
         throw;
     }
@@ -167,7 +188,7 @@ bool AppController::retireUnloadedHero(std::span<const PatchEdit> edits) {
         const auto line = "[diag] " + reason + " pid=" + std::to_string(memory_->identity().pid);
         diagnostic(line, line);
     }
-    journal_.remove(); transaction_.reset();
+    journal_.remove(); transaction_.reset(); boundHandle_.reset();
     return true;
 }
 
@@ -187,55 +208,72 @@ bool AppController::recover() {
         }
         return true;
     };
-    if (!hero_) {
-        Address moves;
-        if (memory_->read(saved_->heroDcb + gowr::moveList, &moves, sizeof(moves))) return false;
-        return retire();
-    }
-    if (saved_->heroDcb != hero_->dcb) return retire();
-    if (!VersionGuard::matchesHero(*memory_, *hero_)) return false;
     bool removeRecord = false;
     bool unloaded = false;
     try {
         memory_->enableWriting();
         ProcessFreeze freeze(memory_->handle());
         if (!memory_->alive()) { freeze.release(); processExited(); return true; }
-        const auto current = VersionGuard::findHero(*memory_, base_);
-        if (!current && memory_->alive()) {
-            Address moves;
-            if (memory_->read(saved_->heroDcb + gowr::moveList, &moves, sizeof(moves))) {
-                freeze.release(); return false;
+        bool readFailed = false;
+        const auto current = VersionGuard::findHero(*memory_, base_, &readFailed);
+        if (!memory_->alive()) { freeze.release(); processExited(); return true; }
+        if (readFailed) { freeze.release(); waitForRead(ConnectionState::WaitingForHero); return !memory_; }
+        if (!current) {
+            const auto hidden = probeHiddenHero(*memory_, saved_->heroDcb);
+            freeze.release();
+            if (hidden != HiddenHero::Unloaded) {
+                waitForRead(ConnectionState::WaitingForHero); return !memory_;
             }
-        }
-        if (!memory_->alive() || !current || current->dcb != saved_->heroDcb ||
-            !VersionGuard::matchesHero(*memory_, *current)) {
+            unloaded = true;
+        } else if (current->dcb != saved_->heroDcb) {
             freeze.release(); unloaded = true;
         } else {
-            const auto patch = PatchTransaction::inspectPrefix(*memory_, saved_->edits);
-            if (patch.state == PatchState::Conflict) {
-                freeze.release();
-                throw std::runtime_error("Game bytes conflict with recovery.bin; snapshot retained");
-            }
-            requested_ = patch.state == PatchState::Applied;
-            if (patch.state == PatchState::Original) removeRecord = true;
+            const auto hero = VersionGuard::inspectHero(*memory_, *current);
+            if (hero.readFailed) { freeze.release(); waitForRead(ConnectionState::WaitingForHero); return !memory_; }
+            if (!hero.matched) { freeze.release(); unloaded = true; }
             else {
-                transaction_ = std::make_unique<PatchTransaction>(*memory_, saved_->edits, patch.touched);
-                config_.mode = saved_->mode;
-                config_.omniDirectional = saved_->omniDirectional;
-                if (!requested_ && readersIdle(memory_->identity().pid, base_)) {
-                    transaction_->rollback();
-                    removeRecord = true;
+                const auto patch = PatchTransaction::inspectPrefix(*memory_, saved_->edits);
+                if (patch.state == PatchState::Conflict) {
+                    freeze.release();
+                    throw std::runtime_error("Game bytes conflict with recovery.bin; snapshot retained");
                 }
+                requested_ = patch.state == PatchState::Applied;
+                if (patch.state == PatchState::Original) removeRecord = true;
+                else {
+                    transaction_ = std::make_unique<PatchTransaction>(*memory_, saved_->edits, patch.touched);
+                    hero_ = current;
+                    config_.mode = saved_->mode;
+                    config_.omniDirectional = saved_->omniDirectional;
+                    boundHandle_.reset();
+                    if (config_.mode == ParryMode::AutoPerfectParry) {
+                        const auto first = base_ + gowr::globalBlockSlots;
+                        for (const auto& edit : saved_->edits) {
+                            if (edit.address >= first && edit.address < first + gowr::globalBlockSlotCount * 16 &&
+                                (edit.address - first) % 16 == 0) {
+                                std::uint64_t handle;
+                                std::memcpy(&handle, edit.replacement.data(), sizeof(handle));
+                                boundHandle_ = handle;
+                            }
+                        }
+                    }
+                    if (!requested_ && readersIdle(memory_->identity().pid, base_)) {
+                        transaction_->rollback();
+                        removeRecord = true;
+                    }
+                }
+                freeze.release();
             }
-            freeze.release();
         }
-    } catch (const MemoryReadError&) { unloaded = true; }
-    catch (const Win32Error&) {
+    } catch (const MemoryReadError&) {
+        if (!memory_->alive()) { processExited(); return true; }
+        return false;
+    } catch (const std::runtime_error&) {
         if (!memory_->alive()) { processExited(); return true; }
         throw;
     }
+    if (!memory_->alive()) { processExited(); return true; }
     if (unloaded) return retire();
-    if (removeRecord) { journal_.remove(); transaction_.reset(); }
+    if (removeRecord) { journal_.remove(); transaction_.reset(); boundHandle_.reset(); }
     saved_.reset();
     return true;
 }
@@ -246,9 +284,24 @@ bool AppController::disable() {
     try {
         ProcessFreeze freeze(memory_->handle());
         if (!memory_->alive()) { freeze.release(); processExited(); return true; }
-        const auto current = VersionGuard::findHero(*memory_, base_);
-        if (!memory_->alive() || !current || current->dcb != hero_->dcb ||
-            !VersionGuard::matchesHero(*memory_, *current)) {
+        bool readFailed = false;
+        const auto current = VersionGuard::findHero(*memory_, base_, &readFailed);
+        if (!memory_->alive()) { freeze.release(); processExited(); return true; }
+        if (readFailed) { freeze.release(); waitForRead(ConnectionState::WaitingForHero); return !memory_; }
+        bool unloaded = false;
+        if (!current) {
+            const auto hidden = probeHiddenHero(*memory_, hero_->dcb);
+            if (hidden == HiddenHero::ReadFailed) {
+                freeze.release(); waitForRead(ConnectionState::WaitingForHero); return !memory_;
+            }
+            unloaded = hidden == HiddenHero::Unloaded;
+        } else if (current->dcb != hero_->dcb) unloaded = true;
+        else {
+            const auto hero = VersionGuard::inspectHero(*memory_, *current);
+            if (hero.readFailed) { freeze.release(); waitForRead(ConnectionState::WaitingForHero); return !memory_; }
+            unloaded = !hero.matched;
+        }
+        if (unloaded) {
             freeze.release();
             return retireUnloadedHero(transaction_->snapshot());
         }
@@ -261,13 +314,14 @@ bool AppController::disable() {
         transaction_->rollback();
         freeze.release();
     } catch (const MemoryReadError&) {
-        return retireUnloadedHero(transaction_->snapshot());
-    } catch (const Win32Error&) {
+        if (!memory_->alive()) { processExited(); return true; }
+        return false;
+    } catch (const std::runtime_error&) {
         if (!memory_->alive()) { processExited(); return true; }
         throw;
     }
     journal_.remove();
-    transaction_.reset();
+    transaction_.reset(); boundHandle_.reset();
     return true;
 }
 
@@ -284,8 +338,8 @@ bool AppController::enable() {
         const auto arena = unpublishedArena_;
         const auto plan = PatchEngine::prepare(*memory_, base_, *hero_, config_.mode, config_.omniDirectional, arena);
         if (!memory_->write(arena, plan.data.data(), plan.data.size())) {
-            if (!memory_->alive()) processExited();
-            return false;
+            if (!memory_->alive()) { processExited(); return false; }
+            throw memoryError("Write unpublished patch data", arena);
         }
         staged = std::make_unique<PatchTransaction>(*memory_);
         for (const auto& edit : plan.edits) staged->stage(edit);
@@ -314,13 +368,14 @@ bool AppController::enable() {
             return false;
         }
         transaction_ = std::move(staged);
+        boundHandle_ = plan.playerHandle;
         return true;
     } catch (const MemoryReadError&) {
         if (staged && staged->active()) throw;
         if (!memory_->alive()) processExited();
         else journal_.remove();
         return false;
-    } catch (const Win32Error&) {
+    } catch (const std::runtime_error&) {
         if (!memory_->alive()) { processExited(); return false; }
         throw;
     }
@@ -328,7 +383,7 @@ bool AppController::enable() {
 
 void AppController::processExited() {
     transaction_.reset(); memory_.reset(); hero_.reset(); saved_.reset();
-    unpublishedArena_ = 0;
+    unpublishedArena_ = 0; boundHandle_.reset();
     requested_ = false; journal_.remove();
     diagnostics_.clear();
     connection(ConnectionState::WaitingForGame);
@@ -337,6 +392,11 @@ void AppController::processExited() {
 void AppController::waitForRead(ConnectionState waiting) {
     if (!memory_->alive()) processExited();
     else if (!transaction_) connection(waiting);
+    else if (!requested_) {
+        state_.pendingEnable = false;
+        if (state_.conn == ConnectionState::WaitingForHero)
+            state_.detailLine = L"等待当前命中判定结束";
+    }
 }
 
 void AppController::poll() {
@@ -377,22 +437,53 @@ void AppController::poll() {
     if (heroReadFailed) { waitForRead(ConnectionState::WaitingForHero); return; }
     auto hero = current ? VersionGuard::inspectHero(*memory_, *current) : HeroInspection{};
     if (hero.readFailed) { waitForRead(ConnectionState::WaitingForHero); return; }
+    const auto refreshHero = [&] {
+        current = VersionGuard::findHero(*memory_, base_, &heroReadFailed);
+        if (heroReadFailed) { waitForRead(ConnectionState::WaitingForHero); return false; }
+        hero = current ? VersionGuard::inspectHero(*memory_, *current) : HeroInspection{};
+        if (hero.readFailed) { waitForRead(ConnectionState::WaitingForHero); return false; }
+        hero_ = current;
+        return true;
+    };
+    if (hero_ && !current && transaction_) {
+        const auto hidden = probeHiddenHero(*memory_, hero_->dcb);
+        if (hidden == HiddenHero::ReadFailed) { waitForRead(ConnectionState::WaitingForHero); return; }
+        if (hidden == HiddenHero::Present) {
+            if (requested_) { connection(ConnectionState::WaitingForHero); return; }
+            if (!disable()) {
+                if (memory_) {
+                    connection(ConnectionState::WaitingForHero);
+                    state_.detailLine = L"等待当前命中判定结束";
+                }
+                return;
+            }
+            if (!memory_) return;
+            hero_.reset(); connection(ConnectionState::WaitingForHero); return;
+        }
+    }
     if (hero_ && hero_ != current && transaction_) {
         const bool sameDcb = current && current->dcb == hero_->dcb && hero.matched;
         if (!(sameDcb ? disable() : retireUnloadedHero(transaction_->snapshot()))) {
-            connection(ConnectionState::WaitingForHero); return;
+            if (memory_) {
+                connection(ConnectionState::WaitingForHero);
+                state_.detailLine = L"等待当前命中判定结束";
+            }
+            return;
         }
         if (!memory_) return;
-        hero_.reset();
-        current = VersionGuard::findHero(*memory_, base_, &heroReadFailed);
-        if (heroReadFailed) { waitForRead(ConnectionState::WaitingForHero); return; }
-        hero = current ? VersionGuard::inspectHero(*memory_, *current) : HeroInspection{};
-        if (hero.readFailed) { waitForRead(ConnectionState::WaitingForHero); return; }
+        if (!refreshHero()) return;
     }
     hero_ = current;
-    if (saved_ && (!hero_ || saved_->heroDcb != hero_->dcb)) {
-        if (!recover()) { connection(ConnectionState::WaitingForHero); return; }
+    if (saved_) {
+        if (!recover()) {
+            if (memory_) {
+                connection(ConnectionState::WaitingForHero);
+                if (transaction_) state_.detailLine = L"等待当前命中判定结束";
+            }
+            return;
+        }
         if (!memory_) return;
+        if (!refreshHero()) return;
     }
     if (!hero_) { connection(ConnectionState::WaitingForHero); return; }
     if (!hero.matched) {
@@ -408,11 +499,24 @@ void AppController::poll() {
         return;
     }
     diagnostics_.clear();
-    if (!recover()) return;
-    if (!memory_) return;
+    if (transaction_ && requested_ && boundHandle_ && !reconfigure_) {
+        try {
+            const auto handle = PatchEngine::playerHandle(*memory_, *hero_);
+            if (!handle) { connection(ConnectionState::WaitingForHero); return; }
+            if (*handle != *boundHandle_) reconfigure_ = true;
+        } catch (const MemoryReadError&) { waitForRead(ConnectionState::WaitingForHero); return; }
+    }
     if ((!requested_ || reconfigure_) && transaction_) {
-        if (!disable()) { state_.detailLine = L"等待当前命中判定结束"; return; }
+        if (!disable()) {
+            if (memory_) {
+                connection(ConnectionState::WaitingForHero);
+                state_.detailLine = L"等待当前命中判定结束";
+            }
+            return;
+        }
         if (!memory_) return;
+        if (!refreshHero()) return;
+        if (!current || !hero.matched) { connection(ConnectionState::WaitingForHero); return; }
     }
     if (requested_ && !transaction_) {
         if (!enable()) {
