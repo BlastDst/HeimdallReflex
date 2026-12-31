@@ -203,8 +203,9 @@ void TrayHost::menu() {
     const auto& state = controller_.state();
     AppendMenuW(popup, MF_STRING | MF_DISABLED, 0, state.statusHeadline.c_str());
     AppendMenuW(popup, MF_SEPARATOR, 0, nullptr);
-    const auto available = state.conn == ConnectionState::AttachedStandby || state.conn == ConnectionState::Armed;
-    AppendMenuW(popup, MF_STRING | (state.enabled ? MF_CHECKED : 0) | (available ? 0 : MF_GRAYED), 1, L"启用完美弹反");
+    const auto available = state.conn == ConnectionState::AttachedStandby || state.conn == ConnectionState::Armed || state.pendingEnable;
+    AppendMenuW(popup, MF_STRING | (state.enabled ? MF_CHECKED : 0) | (available ? 0 : MF_GRAYED), 1,
+                state.enabled ? L"关闭完美弹反" : state.pendingEnable ? L"取消自动开启" : L"启用完美弹反");
     AppendMenuW(popup, MF_STRING | (state.mode == ParryMode::AutoPerfectParry ? MF_CHECKED : 0), 2, L"全自动完美弹反");
     AppendMenuW(popup, MF_STRING | (state.mode == ParryMode::AlwaysPerfectOnBlock ? MF_CHECKED : 0), 3, L"举盾必完美弹反 (LB/L1)");
     AppendMenuW(popup, MF_STRING | (state.omniDirectional ? MF_CHECKED : 0), 4, L"360° 全向招架");
@@ -259,7 +260,7 @@ LRESULT TrayHost::message(UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_LBUTTONUP: {
         const auto scale = windowDpi(window_) / 96.0f;
         action(FlyoutPanel::actionAt(D2D1::Point2F(GET_X_LPARAM(lParam) / scale, GET_Y_LPARAM(lParam) / scale),
-            controller_.state().conn)); return 0;
+            controller_.state().conn, controller_.state().pendingEnable)); return 0;
     }
     case WM_HOTKEY: action(FlyoutAction::ToggleEnabled); return 0;
     case WM_CLOSE: stop(); return 0;

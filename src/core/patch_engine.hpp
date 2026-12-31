@@ -17,6 +17,7 @@ struct PreparedPatch {
 class PatchEngine {
 public:
     static constexpr std::size_t arenaSize = 65536;
+    static std::optional<std::uint64_t> playerHandle(const IMemoryAccessor& memory, const HeroState& hero);
     static PreparedPatch prepare(IMemoryAccessor& memory, Address imageBase,
         const HeroState& hero, ParryMode mode, bool omni, Address arena);
     static bool matchesContext(const IMemoryAccessor& memory, Address imageBase,

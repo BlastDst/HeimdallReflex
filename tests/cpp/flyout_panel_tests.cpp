@@ -22,6 +22,8 @@ int main() {
            "Version mismatch blocks master switch");
     expect(FlyoutPanel::actionAt({285, 95}, ConnectionState::WaitingForHero) == FlyoutAction::None,
            "Waiting for hero blocks master switch");
+    expect(FlyoutPanel::actionAt({285, 95}, ConnectionState::WaitingForHero, true) == FlyoutAction::ToggleEnabled,
+           "Pending automatic enable can be cancelled from master switch");
     expect(FlyoutPanel::actionAt({73, 179}, state) == FlyoutAction::SelectAutomatic, "Automatic mode");
     expect(FlyoutPanel::actionAt({218, 179}, state) == FlyoutAction::SelectOnBlock, "Block mode");
     expect(FlyoutPanel::actionAt({285, 240}, state) == FlyoutAction::ToggleDirection, "Direction switch");
@@ -84,6 +86,16 @@ int main() {
             expect(pixel(218, 352) == heimdall::theme::card, "Quit stays inside the flyout");
             expect(pixel(156, 0) == (snapshot.enabled ? heimdall::theme::gold : heimdall::theme::borderIdle),
                    "Flyout outer border reflects enabled state");
+        }
+        snapshot.conn = ConnectionState::WaitingForHero;
+        snapshot.enabled = false;
+        for (const bool pending : {true, false}) {
+            snapshot.pendingEnable = pending;
+            target->BeginDraw(); panel.draw(*target.Get(), snapshot);
+            expect(SUCCEEDED(target->EndDraw()), "Draw pending/cancelled switch");
+            GdiFlush();
+            expect(pixel(269, 83) == (pending ? heimdall::theme::gold : 0x303849),
+                   "Pending automatic enable and cancellation change switch pixels");
         }
         target.Reset();
         SelectObject(dc, original);
