@@ -17,7 +17,8 @@ public:
     void requestStop();
     [[nodiscard]] const UserConfig& config() const { return config_; }
     [[nodiscard]] const UiStateSnapshot& state() const { return state_; }
-    [[nodiscard]] bool stopped() const { return !transaction_; }
+    [[nodiscard]] bool stopped() const { return !transaction_ && !(saved_ && memory_ && memory_->alive() &&
+            saved_->process == memory_->identity()); }
 private:
     friend struct AppControllerTests;
     void connection(ConnectionState state);
@@ -41,6 +42,7 @@ private:
     std::unique_ptr<PatchTransaction> transaction_;
     std::optional<std::uint64_t> boundHandle_;
     std::optional<RecoveryRecord> saved_;
+    bool stopping_ = false;
     bool requested_ = false;
     bool reconfigure_ = false;
 };

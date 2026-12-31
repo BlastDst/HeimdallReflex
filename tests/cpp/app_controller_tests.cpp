@@ -18,6 +18,9 @@ namespace {
 // PatchTransaction and the on-disk RecoveryJournal are the production code.
 std::map<Address, std::byte> bytes;
 std::function<void()> onFreeze;
+std::function<void()> onThaw;
+bool failRelease;
+unsigned releaseFailures, writingEnables;
 std::function<void(Address, std::size_t)> onRead;
 std::function<void()> onArenaWritten;
 std::set<std::size_t> failedWrites;
@@ -76,7 +79,7 @@ struct SuspendedReader {
 };
 
 void fixture(Address base = gowr::imageBase) {
-    bytes.clear(); onFreeze = {}; onRead = {}; onArenaWritten = {}; failedWrites.clear();
+    bytes.clear(); onFreeze = {}; onThaw = {}; failRelease = false; releaseFailures = writingEnables = 0; onRead = {}; onArenaWritten = {}; failedWrites.clear();
     failedWriteHits.clear(); failedWindowValues.clear(); writeAddresses.clear(); fixturePid = MAXDWORD;
     forbiddenReads.clear(); allowedDcbProbe = 0; failArenaWrite = false; arenaWriteFailures = 0;
     gameWrites = allocations = 0; failedRead = 0; frozen = false; processAlive = true;
@@ -141,7 +144,7 @@ namespace heimdall {
 // without requesting an unsuspended current thread's context.
 ProcessMemory::ProcessMemory(DWORD) : handle_(GetCurrentProcess()), identity_{fixturePid, 1} {}
 ProcessMemory::~ProcessMemory() = default;
-void ProcessMemory::enableWriting() { writable_ = true; }
+void ProcessMemory::enableWriting() { ++writingEnables; writable_ = true; }
 bool ProcessMemory::alive() const { return processAlive; }
 Address ProcessMemory::allocate(std::size_t size) {
     const auto address = arena + allocations++ * PatchEngine::arenaSize;
@@ -195,7 +198,10 @@ ProcessFreeze::~ProcessFreeze() noexcept {
 }
 void ProcessFreeze::release() {
     assert(frozen && std::filesystem::exists(journalPath));
+    if (failRelease) { ++releaseFailures; throw std::runtime_error("injected resume failure"); }
     frozen = false;
+    const auto callback = onThaw;
+    if (callback) callback();
 }
 
 struct AppControllerTests {
@@ -503,8 +509,8 @@ struct AppControllerTests {
             auto config = app->config_; config.omniDirectional = false;
             app->configure(config); // Old patch restored; replacement plan rejected.
             assert(freezes == 2 && app->reconfigure_ && !app->transaction_);
-            assert(app->state_.conn == ConnectionState::AttachedStandby && !app->state_.enabled &&
-                   !app->state_.hasBackupSnapshot && !std::filesystem::exists(journalPath));
+            assert(app->state_.conn == ConnectionState::WaitingForHero && app->state_.pendingEnable &&
+                   !app->state_.enabled && !app->state_.hasBackupSnapshot && !std::filesystem::exists(journalPath));
             config.soundFeedback = !config.soundFeedback;
             app->configure(config);
             assert(freezes == 3 && app->reconfigure_ && !app->state_.enabled);
@@ -881,7 +887,7 @@ struct AppControllerTests {
             };
             app->toggle();
             assert(hits == 1 && gameWrites == 0 && !std::filesystem::exists(journalPath));
-            assert(app->state().conn == (exited ? ConnectionState::WaitingForGame : ConnectionState::AttachedStandby));
+            assert(app->state().conn == (exited ? ConnectionState::WaitingForGame : ConnectionState::WaitingForHero));
         }
         std::cout << "PASS busy native reader delays retirement; prepare read failure waits, target exit cleans up without publication\n";
         for (const int action : {0, 1, 2}) {
@@ -891,6 +897,9 @@ struct AppControllerTests {
             const auto journal = journalBytes();
             unsigned freezes = 0; onFreeze = [&] { ++freezes; };
             gameWrites = 0; writeAddresses.clear();
+            for (const auto& edit : record.edits)
+                if (edit.address < slot || edit.address >= slot + 512)
+                    forbiddenReads[edit.address] = edit.original.size();
             seed<Address>(relocated + gowr::player, 0); app->poll(); app->poll();
             assert(freezes == 0 && gameWrites == 0 && app->transaction_.get() == transaction &&
                    journalBytes() == journal && app->requested_ && app->state().pendingEnable &&
@@ -899,8 +908,8 @@ struct AppControllerTests {
                 seed(relocated + gowr::player, hero.gameObject); app->poll();
                 assert(gameWrites == 0 && freezes == 0 && allocations == 1 &&
                        app->transaction_.get() == transaction && app->state().conn == ConnectionState::Armed);
-                app->toggle();
-            } else if (action == 1) app->toggle(); else app->requestStop();
+                forbiddenReads.clear(); app->toggle();
+            } else { forbiddenReads.clear(); if (action == 1) app->toggle(); else app->requestStop(); }
             assert(freezes == 1 && gameWrites == record.edits.size() && !app->transaction_ &&
                    !app->requested_ && !app->state().pendingEnable && !std::filesystem::exists(journalPath));
             for (std::size_t i = 0; i < record.edits.size(); ++i)
@@ -930,6 +939,8 @@ struct AppControllerTests {
                 app->toggle();
             }
             assert(!std::filesystem::exists(journalPath) && !app->transaction_ && gameWrites == record.edits.size());
+            for (std::size_t i = 0; i < record.edits.size(); ++i)
+                assert(writeAddresses[i] == record.edits[record.edits.size() - 1 - i].address);
             for (const auto& [address, value] : originals) assert(bytes.at(address) == value);
         }
         std::cout << "PASS live slot read failure during disable/recover keeps full journal and retries complete restoration\n";
@@ -967,7 +978,11 @@ struct AppControllerTests {
             bool caught = false;
             try { app->toggle(); }
             catch (const std::runtime_error& error) {
-                caught = std::string(error.what()) == memoryError("Write unpublished patch data", arena).what();
+                caught = true;
+                assert(!exited);
+                const std::string message = error.what();
+                assert(message.find("Write unpublished patch data") != std::string::npos &&
+                       message.find(std::to_string(arena)) != std::string::npos);
             }
             assert(caught == !exited && arenaWriteFailures == 1 && gameWrites == 0 && !frozen &&
                    !app->transaction_ && !std::filesystem::exists(journalPath));
@@ -1003,6 +1018,167 @@ struct AppControllerTests {
                    std::filesystem::exists(journalPath));
         }
         std::cout << "PASS live arena write failure surfaces address; dead target/freeze races clean up; empty retirement skips freeze; cancellation snapshot updates\n";
+        // R1: the observation made after recovery thaws must not change tx ownership.
+        for (const bool newDcb : {false, true}) {
+            auto app = controller(relocated); const auto originals = bytes;
+            app->poll(); app->toggle(); const auto record = *app->journal_.load(); app.reset();
+            app = reopenedAt(relocated); gameWrites = 0; writeAddresses.clear();
+            unsigned thaws = 0;
+            onThaw = [&] {
+                if (++thaws != 1) return;
+                if (newDcb) { unload(record); installNewHero(originals, relocated); }
+                else {
+                    seed<Address>(relocated + gowr::player, 0);
+                    for (const auto& edit : record.edits)
+                        if (edit.address < slot || edit.address >= slot + 512)
+                            forbiddenReads[edit.address] = edit.original.size();
+                }
+            };
+            app->poll(); onThaw = {};
+            assert(thaws >= 1 && !app->saved_ && app->transaction_ && app->requested_);
+            if (newDcb) {
+                const auto next = *app->journal_.load();
+                assert(thaws == 3 && app->hero_->dcb == hero.dcb + delta && next.heroDcb == app->hero_->dcb &&
+                       app->state().conn == ConnectionState::Armed && allocations == 2 &&
+                       gameWrites == 2 + next.edits.size());
+                assert(writeAddresses[0] == slot && writeAddresses[1] == slot + 8);
+                app->toggle(); assert(!app->transaction_ && !std::filesystem::exists(journalPath));
+            } else {
+                assert(thaws == 1 && app->hero_ == hero && app->state().conn == ConnectionState::WaitingForHero &&
+                       gameWrites == 0 && app->journal_.load()->heroDcb == hero.dcb);
+                seed(relocated + gowr::player, hero.gameObject); app->poll();
+                assert(app->hero_ == hero && app->state().conn == ConnectionState::Armed && gameWrites == 0);
+                forbiddenReads.clear(); app->toggle(); assertOriginals(originals);
+            }
+        }
+        std::cout << "PASS recovery-thaw new DCB retires old owner before publishing; hidden player retains transaction ownership\n";
+
+        // R2: saved_ for this live process is unfinished work even before adoption.
+        for (const bool hidden : {false, true}) {
+            auto app = controller(relocated); const auto originals = bytes;
+            app->poll(); app->toggle(); const auto record = *app->journal_.load(); app.reset();
+            app = reopenedAt(relocated); gameWrites = 0; writeAddresses.clear();
+            const auto journal = journalBytes(); unsigned hits = 0;
+            if (hidden) seed<Address>(relocated + gowr::player, 0);
+            else onFreeze = [&] { ++hits; failedRead = slot; };
+            app->poll();
+            assert(app->saved_ && !app->transaction_ && !app->stopped() && journalBytes() == journal);
+            app->requestStop();
+            assert(app->stopping_ && !app->requested_ && app->saved_ && !app->stopped() &&
+                   gameWrites == 0 && journalBytes() == journal && !frozen);
+            if (!hidden) assert(hits == 2 && failedRead == 0);
+            onFreeze = {}; seed(relocated + gowr::player, hero.gameObject); app->poll();
+            assert(app->stopped() && !app->requested_ && !app->saved_ && !app->transaction_ &&
+                   app->state().conn == ConnectionState::AttachedStandby && !std::filesystem::exists(journalPath));
+            assert(gameWrites == record.edits.size() && writeAddresses.size() == record.edits.size());
+            for (std::size_t i = 0; i < record.edits.size(); ++i)
+                assert(writeAddresses[i] == record.edits[record.edits.size() - 1 - i].address);
+            assertOriginals(originals);
+        }
+        {
+            auto app = controller(relocated); app->poll(); app->toggle(); app.reset();
+            app = reopenedAt(relocated); assert(!app->stopped());
+            auto pending = *app->saved_;
+            app->memory_.reset(); assert(app->stopped());
+            app->memory_ = std::make_unique<ProcessMemory>(MAXDWORD);
+            ++pending.process.created; app->saved_ = pending; assert(app->stopped());
+            --pending.process.created; app->saved_ = pending; processAlive = false; assert(app->stopped());
+        }
+        std::cout << "PASS pending live recovery blocks exit; explicit stop persists through hidden/read-failed adoption and restores in reverse\n";
+
+        // R3: deterministic mismatch on the same five pointers must reach frozen retirement.
+        for (const bool stop : {false, true}) {
+            auto app = controller(relocated); app->poll(); app->toggle();
+            const auto record = *app->journal_.load();
+            seed<std::uint32_t>(hero.dcb + gowr::moveList + 8, 2100);
+            for (const auto& edit : record.edits)
+                if (edit.address < slot || edit.address >= slot + 512)
+                    forbiddenReads[edit.address] = edit.original.size();
+            gameWrites = 0; writeAddresses.clear(); unsigned hits = 0;
+            onFreeze = [&] { ++hits; };
+            if (stop) app->requestStop(); else app->toggle();
+            assert(hits == 2 && app->stopped() && !app->transaction_ && !app->requested_ &&
+                   !std::filesystem::exists(journalPath) && app->state().conn == ConnectionState::WaitingForHero &&
+                   (writeAddresses == std::vector<Address>{slot, slot + 8}));
+        }
+        std::cout << "PASS same-address confirmed hero mismatch allows toggle/exit to retire only resident fields\n";
+
+        // R4: deletion failures after successful thaw remain filesystem errors, never null dereferences.
+        for (const int action : {0, 1, 2, 3}) {
+            auto app = controller(relocated); app->poll();
+            if (action) app->toggle();
+            if (action == 2) { app.reset(); app = reopenedAt(relocated); }
+            if (action == 3) unload(*app->journal_.load());
+            HANDLE locked = INVALID_HANDLE_VALUE; unsigned hits = 0;
+            onFreeze = [&] {
+                ++hits; processAlive = false;
+                locked = CreateFileW(journalPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                assert(locked != INVALID_HANDLE_VALUE);
+            };
+            bool caught = false;
+            try {
+                if (action == 0) app->enable();
+                else if (action == 1) app->disable();
+                else if (action == 2) app->recover();
+                else app->retireUnloadedHero(app->transaction_->snapshot());
+            } catch (const std::filesystem::filesystem_error& error) {
+                caught = true;
+                assert(error.path1() == journalPath && error.code().value() != 0);
+            }
+            assert(caught && hits == 1 && !frozen && !app->memory_ && std::filesystem::exists(journalPath));
+            assert(CloseHandle(locked)); onFreeze = {};
+        }
+        std::cout << "PASS exited target plus locked recovery exposes filesystem deletion error from all four operations\n";
+
+        // Recoverable reads still explicitly verify resume, so a live resume failure is visible.
+        for (const int action : {0, 1, 2}) {
+            auto app = controller(relocated); app->poll();
+            if (action) app->toggle();
+            if (action == 2) { app.reset(); app = reopenedAt(relocated); }
+            gameWrites = 0; unsigned hits = 0;
+            onFreeze = [&] { ++hits; failedRead = action ? slot : branch + 0x18; failRelease = true; };
+            bool caught = false;
+            try {
+                if (action == 0) app->enable(); else if (action == 1) app->disable(); else app->recover();
+            } catch (const std::runtime_error& error) { caught = std::string(error.what()) == "injected resume failure"; }
+            assert(caught && hits == 1 && failedRead == 0 && releaseFailures == 1 && !frozen &&
+                   processAlive && gameWrites == 0);
+            if (action) assert(std::filesystem::exists(journalPath));
+        }
+        {
+            auto app = controller(relocated); app->poll(); app->toggle(); auto record = *app->journal_.load();
+            record.edits.back().original.resize(1); record.edits.back().replacement.resize(1);
+            app->journal_.save(record); app.reset(); app = reopenedAt(relocated);
+            const auto journal = journalBytes(); gameWrites = 0;
+            bool caught = false;
+            try { app->poll(); }
+            catch (const std::runtime_error& error) {
+                caught = std::string(error.what()) == "Invalid recovery slot handle width; snapshot retained";
+            }
+            assert(caught && app->saved_ && gameWrites == 0 && journalBytes() == journal);
+        }
+        {
+            auto app = controller(relocated); const auto originals = bytes;
+            app->config_.mode = ParryMode::AlwaysPerfectOnBlock; app->config_.omniDirectional = false;
+            app->poll(); app->toggle(); const auto record = *app->journal_.load();
+            app.reset(); unload(record); installNewHero(originals, relocated); app = reopenedAt(relocated);
+            const auto enables = writingEnables; unsigned hits = 0; onFreeze = [&] { ++hits; };
+            app->poll();
+            assert(hits == 0 && writingEnables == enables && gameWrites == 0 && !app->saved_ &&
+                   !std::filesystem::exists(journalPath) && app->state().conn == ConnectionState::AttachedStandby);
+        }
+        {
+            auto app = controller(relocated); app->poll(); unsigned hits = 0;
+            onFreeze = [&] { ++hits; seed<std::uint16_t>(handleObject + 0x1dc, 0x5678); };
+            app->toggle();
+            assert(hits == 1 && !app->transaction_ && app->state().pendingEnable &&
+                   app->state().conn == ConnectionState::WaitingForHero && app->requested_);
+            onFreeze = {}; app->toggle();
+            assert(!app->requested_ && !app->state().pendingEnable && !app->transaction_);
+            app->poll(); assert(app->state().conn == ConnectionState::AttachedStandby && allocations == 1);
+        }
+        std::cout << "PASS read retry verifies resume; short recovery handle rejected; resident-free restart skips writing/freeze; blocked enable stays cancellable\n";
         RecoveryJournal(journalPath).remove();
     }
 };

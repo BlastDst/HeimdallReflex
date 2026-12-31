@@ -205,7 +205,7 @@ void TrayHost::menu() {
     AppendMenuW(popup, MF_SEPARATOR, 0, nullptr);
     const auto available = state.conn == ConnectionState::AttachedStandby || state.conn == ConnectionState::Armed || state.pendingEnable;
     AppendMenuW(popup, MF_STRING | (state.enabled ? MF_CHECKED : 0) | (available ? 0 : MF_GRAYED), 1,
-                state.pendingEnable ? L"取消自动开启" : L"启用完美弹反");
+                state.enabled ? L"关闭完美弹反" : state.pendingEnable ? L"取消自动开启" : L"启用完美弹反");
     AppendMenuW(popup, MF_STRING | (state.mode == ParryMode::AutoPerfectParry ? MF_CHECKED : 0), 2, L"全自动完美弹反");
     AppendMenuW(popup, MF_STRING | (state.mode == ParryMode::AlwaysPerfectOnBlock ? MF_CHECKED : 0), 3, L"举盾必完美弹反 (LB/L1)");
     AppendMenuW(popup, MF_STRING | (state.omniDirectional ? MF_CHECKED : 0), 4, L"360° 全向招架");
