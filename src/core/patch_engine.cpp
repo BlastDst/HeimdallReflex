@@ -51,7 +51,7 @@ PointerList pointerList(const IMemoryAccessor& memory, Address header, std::uint
     const auto count = get<std::uint32_t>(bytes, 8);
     if (count > maximum) throw memoryError("Unexpected DCB list length", header);
     std::vector<Address> result(count);
-    if (count && !memory.read(list, result.data(), count * sizeof(Address))) throw memoryError("Read DCB list", list);
+    if (count && !memory.read(list, result.data(), count * sizeof(Address))) throw MemoryReadError("Read DCB list", list);
     return {list, std::move(result)};
 }
 

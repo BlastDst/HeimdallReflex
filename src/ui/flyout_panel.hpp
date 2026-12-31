@@ -22,7 +22,7 @@ class FlyoutPanel {
 public:
     explicit FlyoutPanel(IDWriteFactory& factory);
     void draw(ID2D1RenderTarget& target, const UiStateSnapshot& state) const;
-    [[nodiscard]] static FlyoutAction actionAt(D2D1_POINT_2F point, ConnectionState state);
+    [[nodiscard]] static FlyoutAction actionAt(D2D1_POINT_2F point, ConnectionState state, bool pendingEnable = false);
 
 private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> title_;

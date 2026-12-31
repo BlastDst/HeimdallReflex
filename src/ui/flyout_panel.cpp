@@ -122,7 +122,7 @@ void FlyoutPanel::draw(ID2D1RenderTarget& target, const UiStateSnapshot& state) 
     std::wstring_view detail = state.detailLine;
     if (detail.empty()) detail = canToggle(state.conn) ? L"关闭即恢复原判定" : status.title;
     paint.text(detail, small_.Get(), {25, 98, 237, 114}, theme::secondary);
-    paint.toggle(286, 91, state.enabled);
+    paint.toggle(286, 91, state.enabled || state.pendingEnable);
 
     paint.text(L"触发模式", small_.Get(), {14, 127, 90, 144}, theme::secondary);
     paint.box({14, 144, 298, 199}, 8, theme::well);
@@ -153,8 +153,9 @@ void FlyoutPanel::draw(ID2D1RenderTarget& target, const UiStateSnapshot& state) 
     paint.border({0.5f, 0.5f, 311.5f, 375.5f}, 12, state.enabled ? theme::gold : theme::borderIdle);
 }
 
-FlyoutAction FlyoutPanel::actionAt(D2D1_POINT_2F point, ConnectionState state) {
-    if (contains(master, point) && canToggle(state)) return FlyoutAction::ToggleEnabled;
+FlyoutAction FlyoutPanel::actionAt(D2D1_POINT_2F point, ConnectionState state, bool pendingEnable) {
+    if (contains(master, point) && (canToggle(state) || (state == ConnectionState::WaitingForHero && pendingEnable)))
+        return FlyoutAction::ToggleEnabled;
     if (contains(automatic, point)) return FlyoutAction::SelectAutomatic;
     if (contains(onBlock, point)) return FlyoutAction::SelectOnBlock;
     if (contains(direction, point)) return FlyoutAction::ToggleDirection;

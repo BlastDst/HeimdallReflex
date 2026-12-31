@@ -1,5 +1,6 @@
 #include "app_controller.hpp"
 #include "patch_engine.hpp"
+#include "gowr_offsets.hpp"
 #include "process_freeze.hpp"
 #include "win32_error.hpp"
 #include <tlhelp32.h>
@@ -55,12 +56,20 @@ bool readersIdle(DWORD pid, Address base) {
     if (!Thread32First(snapshot.handle, &entry)) throw win32Error("Thread32First");
     do {
         if (entry.th32OwnerProcessID != pid) continue;
-        const auto thread = OpenThread(THREAD_GET_CONTEXT, FALSE, entry.th32ThreadID);
-        if (!thread) throw win32Error("OpenThread(context)");
+        const auto thread = OpenThread(THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ThreadID);
+        if (!thread) {
+            const auto error = GetLastError();
+            if (error == ERROR_INVALID_PARAMETER) continue;
+            throw win32Error("OpenThread(context)", error);
+        }
         CONTEXT context{}; context.ContextFlags = CONTEXT_CONTROL;
         const auto ok = GetThreadContext(thread, &context);
         const auto error = GetLastError();
+        DWORD exitCode = STILL_ACTIVE;
+        const bool exited = !ok && error != ERROR_ACCESS_DENIED && GetExitCodeThread(thread, &exitCode) &&
+                            exitCode != STILL_ACTIVE;
         CloseHandle(thread);
+        if (exited) continue;
         if (!ok) throw win32Error("GetThreadContext", error);
         if (context.Rip >= base + 0xcac1a4 && context.Rip <= base + 0xcac1aa) return false;
     } while (Thread32Next(snapshot.handle, &entry));
@@ -86,6 +95,7 @@ void AppController::diagnostic(const std::string& key, const std::string& line) 
 void AppController::connection(ConnectionState value) {
     state_.conn = value;
     state_.enabled = transaction_ && transaction_->active();
+    state_.pendingEnable = value == ConnectionState::WaitingForHero && requested_;
     state_.hasBackupSnapshot = transaction_ != nullptr;
     state_.mode = config_.mode;
     state_.omniDirectional = config_.omniDirectional;
@@ -101,7 +111,8 @@ void AppController::connection(ConnectionState value) {
     case ConnectionState::VersionMismatch:
         state_.statusHeadline = L"版本不匹配 · 已保护"; state_.detailLine = L"仅支持 GoWR-6685700（详见日志）"; break;
     case ConnectionState::WaitingForHero:
-        state_.statusHeadline = L"等待奎托斯载入"; state_.detailLine = L"当前非奎托斯或动作表未就绪"; break;
+        state_.statusHeadline = L"等待奎托斯载入";
+        state_.detailLine = requested_ ? L"等待奎托斯 · 载入后自动开启" : L"当前非奎托斯或动作表未就绪"; break;
     case ConnectionState::AttachedStandby:
         state_.statusHeadline = L"已连接 · 原版判定"; state_.detailLine = L"GoWR-6685700 · F9 开启"; break;
     case ConnectionState::Armed:
@@ -111,43 +122,136 @@ void AppController::connection(ConnectionState value) {
     }
 }
 
-void AppController::recover() {
-    if (!saved_) return;
-    if (saved_->process != memory_->identity()) {
-        journal_.remove(); saved_.reset(); return;
+bool AppController::retireUnloadedHero(std::span<const PatchEdit> edits) {
+    if (!memory_->alive()) { processExited(); return true; }
+    std::vector<PatchEdit> slots, activation;
+    const auto firstSlot = base_ + gowr::globalBlockSlots;
+    for (const auto& edit : edits)
+        if (edit.address >= firstSlot && edit.address < firstSlot + gowr::globalBlockSlotCount * 16)
+            slots.push_back(edit);
+    // PatchEngine appends the manual omni activation last, after all DCB edits.
+    // Its zero -> UINT64_MAX mask is unchanged in the on-disk journal format.
+    if (!edits.empty()) {
+        const auto& last = edits.back();
+        if (last.original == std::vector<std::byte>(8) &&
+            last.replacement == std::vector<std::byte>(8, std::byte{0xff})) activation.push_back(last);
     }
-    if (saved_->imageBase != base_ || saved_->heroDcb != hero_->dcb)
-        throw std::runtime_error("Recovery belongs to an unloaded hero; restart the game before removing recovery.bin");
-    memory_->enableWriting();
-    bool removeRecord = false;
-    {
+    std::vector<std::string> notices;
+    try {
+        memory_->enableWriting();
         ProcessFreeze freeze(memory_->handle());
-        const auto patch = PatchTransaction::inspectPrefix(*memory_, saved_->edits);
-        if (patch.state == PatchState::Conflict) {
-            freeze.release();
-            throw std::runtime_error("Game bytes conflict with recovery.bin; snapshot retained");
+        if (memory_->alive() && !slots.empty() && !readersIdle(memory_->identity().pid, base_)) {
+            freeze.release(); return false;
         }
-        requested_ = patch.state == PatchState::Applied;
-        if (patch.state == PatchState::Original) removeRecord = true;
-        else {
-            transaction_ = std::make_unique<PatchTransaction>(*memory_, saved_->edits, patch.touched);
-            config_.mode = saved_->mode;
-            config_.omniDirectional = saved_->omniDirectional;
-            if (!requested_ && readersIdle(memory_->identity().pid, base_)) {
-                transaction_->rollback();
-                removeRecord = true;
+        const auto restore = [&](const std::vector<PatchEdit>& fields) {
+            if (fields.empty() || !memory_->alive()) return;
+            try {
+                const auto patch = PatchTransaction::inspectPrefix(*memory_, fields);
+                if (patch.state == PatchState::Conflict) {
+                    notices.emplace_back("retire_conflict"); return;
+                }
+                // Treat the owner/handle pair together: a foreign handle must
+                // also keep its owner. Only undo the prefix that we still own.
+                PatchTransaction cleanup(*memory_, fields, patch.touched);
+                cleanup.rollback();
+            } catch (const MemoryReadError&) { notices.emplace_back("retire_unreadable"); }
+        };
+        restore(slots); restore(activation);
+        freeze.release();
+    } catch (const Win32Error&) {
+        if (!memory_->alive()) { processExited(); return true; }
+        throw;
+    }
+    if (!memory_->alive()) { processExited(); return true; }
+    for (const auto& reason : notices) {
+        const auto line = "[diag] " + reason + " pid=" + std::to_string(memory_->identity().pid);
+        diagnostic(line, line);
+    }
+    journal_.remove(); transaction_.reset();
+    return true;
+}
+
+bool AppController::recover() {
+    if (!saved_) return true;
+    if (saved_->process != memory_->identity()) {
+        journal_.remove(); saved_.reset(); return true;
+    }
+    if (saved_->imageBase != base_)
+        throw std::runtime_error("Recovery image base conflicts with the running game; snapshot retained");
+    const auto retire = [&] {
+        if (!retireUnloadedHero(saved_->edits)) return false;
+        saved_.reset();
+        if (memory_) {
+            const auto line = "[diag] retired_stale_recovery pid=" + std::to_string(memory_->identity().pid);
+            diagnostic(line, line);
+        }
+        return true;
+    };
+    if (!hero_) {
+        Address moves;
+        if (memory_->read(saved_->heroDcb + gowr::moveList, &moves, sizeof(moves))) return false;
+        return retire();
+    }
+    if (saved_->heroDcb != hero_->dcb) return retire();
+    if (!VersionGuard::matchesHero(*memory_, *hero_)) return false;
+    bool removeRecord = false;
+    bool unloaded = false;
+    try {
+        memory_->enableWriting();
+        ProcessFreeze freeze(memory_->handle());
+        if (!memory_->alive()) { freeze.release(); processExited(); return true; }
+        const auto current = VersionGuard::findHero(*memory_, base_);
+        if (!current && memory_->alive()) {
+            Address moves;
+            if (memory_->read(saved_->heroDcb + gowr::moveList, &moves, sizeof(moves))) {
+                freeze.release(); return false;
             }
         }
-        freeze.release();
+        if (!memory_->alive() || !current || current->dcb != saved_->heroDcb ||
+            !VersionGuard::matchesHero(*memory_, *current)) {
+            freeze.release(); unloaded = true;
+        } else {
+            const auto patch = PatchTransaction::inspectPrefix(*memory_, saved_->edits);
+            if (patch.state == PatchState::Conflict) {
+                freeze.release();
+                throw std::runtime_error("Game bytes conflict with recovery.bin; snapshot retained");
+            }
+            requested_ = patch.state == PatchState::Applied;
+            if (patch.state == PatchState::Original) removeRecord = true;
+            else {
+                transaction_ = std::make_unique<PatchTransaction>(*memory_, saved_->edits, patch.touched);
+                config_.mode = saved_->mode;
+                config_.omniDirectional = saved_->omniDirectional;
+                if (!requested_ && readersIdle(memory_->identity().pid, base_)) {
+                    transaction_->rollback();
+                    removeRecord = true;
+                }
+            }
+            freeze.release();
+        }
+    } catch (const MemoryReadError&) { unloaded = true; }
+    catch (const Win32Error&) {
+        if (!memory_->alive()) { processExited(); return true; }
+        throw;
     }
+    if (unloaded) return retire();
     if (removeRecord) { journal_.remove(); transaction_.reset(); }
     saved_.reset();
+    return true;
 }
 
 bool AppController::disable() {
     if (!transaction_) return true;
-    {
+    if (!memory_->alive()) { processExited(); return true; }
+    try {
         ProcessFreeze freeze(memory_->handle());
+        if (!memory_->alive()) { freeze.release(); processExited(); return true; }
+        const auto current = VersionGuard::findHero(*memory_, base_);
+        if (!memory_->alive() || !current || current->dcb != hero_->dcb ||
+            !VersionGuard::matchesHero(*memory_, *current)) {
+            freeze.release();
+            return retireUnloadedHero(transaction_->snapshot());
+        }
         const auto patch = PatchTransaction::inspectPrefix(*memory_, transaction_->snapshot());
         if (patch.state == PatchState::Conflict || patch.touched != transaction_->applied()) {
             freeze.release();
@@ -156,6 +260,11 @@ bool AppController::disable() {
         if (!readersIdle(memory_->identity().pid, base_)) { freeze.release(); return false; }
         transaction_->rollback();
         freeze.release();
+    } catch (const MemoryReadError&) {
+        return retireUnloadedHero(transaction_->snapshot());
+    } catch (const Win32Error&) {
+        if (!memory_->alive()) { processExited(); return true; }
+        throw;
     }
     journal_.remove();
     transaction_.reset();
@@ -163,40 +272,58 @@ bool AppController::disable() {
 }
 
 bool AppController::enable() {
-    memory_->enableWriting();
-    const auto current = VersionGuard::findHero(*memory_, base_);
-    if (!current || current != hero_ || !VersionGuard::matchesHero(*memory_, *current)) return false;
-    if (!unpublishedArena_) unpublishedArena_ = memory_->allocate(PatchEngine::arenaSize);
-    const auto arena = unpublishedArena_;
-    const auto plan = PatchEngine::prepare(*memory_, base_, *hero_, config_.mode, config_.omniDirectional, arena);
-    if (!memory_->write(arena, plan.data.data(), plan.data.size())) throw memoryError("Write unpublished patch data", arena);
-    auto staged = std::make_unique<PatchTransaction>(*memory_);
-    for (const auto& edit : plan.edits) staged->stage(edit);
-    // Flush the undo record before publishing any game-owned pointer or field.
-    journal_.save({memory_->identity(), base_, hero_->dcb, config_.mode, config_.omniDirectional, plan.edits});
+    std::unique_ptr<PatchTransaction> staged;
     try {
-        ProcessFreeze freeze(memory_->handle());
-        if (readersIdle(memory_->identity().pid, base_) &&
-            PatchEngine::matchesContext(*memory_, base_, *hero_, plan) &&
-            PatchTransaction::inspect(*memory_, staged->snapshot()) == PatchState::Original) {
-            staged->commit();
-            unpublishedArena_ = 0; // Published objects live until the game exits.
+        memory_->enableWriting();
+        const auto current = VersionGuard::findHero(*memory_, base_);
+        if (!current || current != hero_ || !VersionGuard::matchesHero(*memory_, *current)) {
+            if (!memory_->alive()) processExited();
+            return false;
         }
-        freeze.release();
-    } catch (...) {
-        // Freeze has already unwound. Keep the original error even if removing
-        // an unused record fails; an uncertain/partly applied patch keeps it.
+        if (!unpublishedArena_) unpublishedArena_ = memory_->allocate(PatchEngine::arenaSize);
+        const auto arena = unpublishedArena_;
+        const auto plan = PatchEngine::prepare(*memory_, base_, *hero_, config_.mode, config_.omniDirectional, arena);
+        if (!memory_->write(arena, plan.data.data(), plan.data.size())) {
+            if (!memory_->alive()) processExited();
+            return false;
+        }
+        staged = std::make_unique<PatchTransaction>(*memory_);
+        for (const auto& edit : plan.edits) staged->stage(edit);
+        // Flush the undo record before publishing any game-owned pointer or field.
+        journal_.save({memory_->identity(), base_, hero_->dcb, config_.mode, config_.omniDirectional, plan.edits});
+        try {
+            ProcessFreeze freeze(memory_->handle());
+            if (memory_->alive() && readersIdle(memory_->identity().pid, base_) &&
+                PatchEngine::matchesContext(*memory_, base_, *hero_, plan) &&
+                PatchTransaction::inspect(*memory_, staged->snapshot()) == PatchState::Original) {
+                staged->commit();
+                unpublishedArena_ = 0; // Published objects live until the game exits.
+            }
+            freeze.release();
+        } catch (...) {
+            // Freeze has already unwound. Keep the original error even if removing
+            // an unused record fails; an uncertain/partly applied patch keeps it.
+            if (!staged->active()) {
+                try { journal_.remove(); } catch (...) { }
+            } else unpublishedArena_ = 0;
+            throw;
+        }
+        if (!memory_->alive()) { processExited(); return false; }
         if (!staged->active()) {
-            try { journal_.remove(); } catch (...) { }
-        } else unpublishedArena_ = 0;
+            journal_.remove();
+            return false;
+        }
+        transaction_ = std::move(staged);
+        return true;
+    } catch (const MemoryReadError&) {
+        if (staged && staged->active()) throw;
+        if (!memory_->alive()) processExited();
+        else journal_.remove();
+        return false;
+    } catch (const Win32Error&) {
+        if (!memory_->alive()) { processExited(); return false; }
         throw;
     }
-    if (!staged->active()) {
-        journal_.remove();
-        return false;
-    }
-    transaction_ = std::move(staged);
-    return true;
 }
 
 void AppController::processExited() {
@@ -246,15 +373,27 @@ void AppController::poll() {
         return;
     }
     bool heroReadFailed = false;
-    const auto current = VersionGuard::findHero(*memory_, base_, &heroReadFailed);
+    auto current = VersionGuard::findHero(*memory_, base_, &heroReadFailed);
     if (heroReadFailed) { waitForRead(ConnectionState::WaitingForHero); return; }
-    const auto hero = current ? VersionGuard::inspectHero(*memory_, *current) : HeroInspection{};
+    auto hero = current ? VersionGuard::inspectHero(*memory_, *current) : HeroInspection{};
     if (hero.readFailed) { waitForRead(ConnectionState::WaitingForHero); return; }
     if (hero_ && hero_ != current && transaction_) {
-        requested_ = false;
-        if (!disable()) return;
+        const bool sameDcb = current && current->dcb == hero_->dcb && hero.matched;
+        if (!(sameDcb ? disable() : retireUnloadedHero(transaction_->snapshot()))) {
+            connection(ConnectionState::WaitingForHero); return;
+        }
+        if (!memory_) return;
+        hero_.reset();
+        current = VersionGuard::findHero(*memory_, base_, &heroReadFailed);
+        if (heroReadFailed) { waitForRead(ConnectionState::WaitingForHero); return; }
+        hero = current ? VersionGuard::inspectHero(*memory_, *current) : HeroInspection{};
+        if (hero.readFailed) { waitForRead(ConnectionState::WaitingForHero); return; }
     }
     hero_ = current;
+    if (saved_ && (!hero_ || saved_->heroDcb != hero_->dcb)) {
+        if (!recover()) { connection(ConnectionState::WaitingForHero); return; }
+        if (!memory_) return;
+    }
     if (!hero_) { connection(ConnectionState::WaitingForHero); return; }
     if (!hero.matched) {
         std::ostringstream key;
@@ -269,12 +408,15 @@ void AppController::poll() {
         return;
     }
     diagnostics_.clear();
-    recover();
+    if (!recover()) return;
+    if (!memory_) return;
     if ((!requested_ || reconfigure_) && transaction_) {
         if (!disable()) { state_.detailLine = L"等待当前命中判定结束"; return; }
+        if (!memory_) return;
     }
     if (requested_ && !transaction_) {
         if (!enable()) {
+            if (!memory_) return;
             connection(ConnectionState::AttachedStandby);
             state_.detailLine = L"等待主角状态稳定";
             return;
@@ -285,7 +427,8 @@ void AppController::poll() {
 }
 
 void AppController::toggle() {
-    if (state_.conn != ConnectionState::AttachedStandby && state_.conn != ConnectionState::Armed) return;
+    if (state_.conn != ConnectionState::AttachedStandby && state_.conn != ConnectionState::Armed &&
+        !(state_.conn == ConnectionState::WaitingForHero && requested_)) return;
     requested_ = !requested_;
     poll();
 }

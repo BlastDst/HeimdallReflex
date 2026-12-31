@@ -22,6 +22,8 @@ int main() {
            "Version mismatch blocks master switch");
     expect(FlyoutPanel::actionAt({285, 95}, ConnectionState::WaitingForHero) == FlyoutAction::None,
            "Waiting for hero blocks master switch");
+    expect(FlyoutPanel::actionAt({285, 95}, ConnectionState::WaitingForHero, true) == FlyoutAction::ToggleEnabled,
+           "Pending automatic enable can be cancelled from master switch");
     expect(FlyoutPanel::actionAt({73, 179}, state) == FlyoutAction::SelectAutomatic, "Automatic mode");
     expect(FlyoutPanel::actionAt({218, 179}, state) == FlyoutAction::SelectOnBlock, "Block mode");
     expect(FlyoutPanel::actionAt({285, 240}, state) == FlyoutAction::ToggleDirection, "Direction switch");

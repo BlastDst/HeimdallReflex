@@ -32,6 +32,7 @@ struct UiStateSnapshot {
     ConnectionState conn = ConnectionState::WaitingForGame;
     ParryMode mode = ParryMode::AutoPerfectParry;
     bool enabled = false;
+    bool pendingEnable = false;
     bool omniDirectional = true;
     bool soundFeedback = true;
     std::uint32_t processId = 0;

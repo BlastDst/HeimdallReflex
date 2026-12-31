@@ -23,7 +23,8 @@ private:
     void connection(ConnectionState state);
     bool disable();
     bool enable();
-    void recover();
+    bool recover();
+    bool retireUnloadedHero(std::span<const PatchEdit> edits);
     void processExited();
     void waitForRead(ConnectionState waiting);
     void diagnostic(const std::string& key, const std::string& line);
