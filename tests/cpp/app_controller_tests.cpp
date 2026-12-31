@@ -712,16 +712,10 @@ struct AppControllerTests {
                      "     zero rollback writes, mutated game bytes and recovery journal retained\n";
 
         const auto unload = [&](const RecoveryRecord& record) {
-            for (const auto& edit : record.edits) {
-                if (edit.address >= slot && edit.address < slot + 512) continue;
-                if (edit.original == std::vector<std::byte>(8) &&
-                    edit.replacement == std::vector<std::byte>(8, std::byte{0xff})) continue;
-                forbiddenReads[edit.address] = edit.original.size();
-                for (std::size_t i = 0; i < edit.original.size(); ++i) bytes.erase(edit.address + i);
-            }
-            for (unsigned i = 0; i < 12; ++i) bytes.erase(hero.dcb + gowr::moveList + i);
+            bytes.erase(bytes.lower_bound(hero.gameObject), bytes.lower_bound(arena));
+            forbiddenReads[hero.gameObject] = arena - hero.gameObject;
             allowedDcbProbe = hero.dcb + gowr::moveList;
-            forbiddenReads[allowedDcbProbe] = 12;
+            assert(bytes.lower_bound(hero.gameObject) == bytes.lower_bound(arena));
             seed<Address>(record.imageBase + gowr::player, 0);
             gameWrites = 0; writeAddresses.clear();
         };
@@ -769,6 +763,46 @@ struct AppControllerTests {
             app->toggle(); assert(!std::filesystem::exists(journalPath));
         }
         std::cout << "PASS ASLR unload never reads/writes old DCB, clears handle then owner; new DCB auto-rearms with new journal\n";
+        for (const int action : {0, 1, 2}) {
+            auto app = controller(relocated); const auto originals = bytes;
+            app->poll(); app->toggle(); unload(*app->journal_.load()); app->poll();
+            installNewHero(originals, relocated);
+            seed<std::uint32_t>(handleObject + delta + 0x1e8, 0);
+            const auto allocated = allocations, writes = gameWrites;
+            unsigned freezes = 0; onFreeze = [&] { ++freezes; };
+            app->poll(); app->poll();
+            assert(allocations == allocated && gameWrites == writes && freezes == 0 &&
+                   !app->transaction_ && !std::filesystem::exists(journalPath) && app->requested_ &&
+                   app->state().conn == ConnectionState::WaitingForHero && app->state().pendingEnable);
+            if (action == 1) app->toggle();
+            if (action == 2) app->requestStop();
+            seed<std::uint32_t>(handleObject + delta + 0x1e8, 1u << 25);
+            app->poll(); app->poll();
+            if (action == 0) {
+                const auto next = *app->journal_.load();
+                assert(app->state().conn == ConnectionState::Armed && next.heroDcb == hero.dcb + delta &&
+                       allocations == allocated + 1 && freezes == 1 && gameWrites == writes + next.edits.size());
+                app->toggle(); assert(!app->transaction_ && !std::filesystem::exists(journalPath));
+            } else {
+                assert(!app->requested_ && !app->transaction_ && !app->state().pendingEnable &&
+                       app->state().conn == ConnectionState::AttachedStandby && app->stopped() &&
+                       allocations == allocated && gameWrites == writes && freezes == 0 &&
+                       !std::filesystem::exists(journalPath));
+            }
+        }
+        {
+            auto app = controller(relocated); app->poll(); unsigned hits = 0;
+            onFreeze = [&] { ++hits; seed<std::uint32_t>(handleObject + 0x1e8, 0); };
+            app->toggle(); onFreeze = {};
+            assert(hits == 1 && allocations == 1 && gameWrites == 0);
+            app->poll(); app->poll();
+            assert(allocations == 1 && gameWrites == 0 && !std::filesystem::exists(journalPath) &&
+                   app->state().pendingEnable);
+            seed<std::uint32_t>(handleObject + 0x1e8, 1u << 25); app->poll();
+            assert(app->state().conn == ConnectionState::Armed && allocations == 1);
+            app->toggle();
+        }
+        std::cout << "PASS unavailable native handle waits across polls without allocation/publication; ready handle rearms once, toggle/stop cancel\n";
         {
             auto app = controller(relocated); app->poll(); app->toggle();
             const auto record = *app->journal_.load(); unload(record);
@@ -1045,7 +1079,8 @@ struct AppControllerTests {
                 app->toggle(); assert(!app->transaction_ && !std::filesystem::exists(journalPath));
             } else {
                 assert(thaws == 1 && app->hero_ == hero && app->state().conn == ConnectionState::WaitingForHero &&
-                       gameWrites == 0 && app->journal_.load()->heroDcb == hero.dcb);
+                       gameWrites == 0 && app->journal_.load()->heroDcb == hero.dcb &&
+                       app->state().detailLine == L"过场隐藏 · 补丁保持待恢复");
                 seed(relocated + gowr::player, hero.gameObject); app->poll();
                 assert(app->hero_ == hero && app->state().conn == ConnectionState::Armed && gameWrites == 0);
                 forbiddenReads.clear(); app->toggle(); assertOriginals(originals);
@@ -1061,11 +1096,19 @@ struct AppControllerTests {
             const auto journal = journalBytes(); unsigned hits = 0;
             if (hidden) seed<Address>(relocated + gowr::player, 0);
             else onFreeze = [&] { ++hits; failedRead = slot; };
+            if (hidden) onFreeze = [&] { ++hits; };
             app->poll();
             assert(app->saved_ && !app->transaction_ && !app->stopped() && journalBytes() == journal);
+            if (hidden) {
+                app->poll();
+                assert(hits == 0 && app->state().conn == ConnectionState::WaitingForHero &&
+                       app->state().detailLine == L"过场隐藏 · 待载入后接管恢复");
+            }
             app->requestStop();
             assert(app->stopping_ && !app->requested_ && app->saved_ && !app->stopped() &&
-                   gameWrites == 0 && journalBytes() == journal && !frozen);
+                   gameWrites == 0 && journalBytes() == journal && !frozen &&
+                   app->state().detailLine == L"等待恢复原判定后退出");
+            if (hidden) assert(hits == 1);
             if (!hidden) assert(hits == 2 && failedRead == 0);
             onFreeze = {}; seed(relocated + gowr::player, hero.gameObject); app->poll();
             assert(app->stopped() && !app->requested_ && !app->saved_ && !app->transaction_ &&
@@ -1085,6 +1128,43 @@ struct AppControllerTests {
             --pending.process.created; app->saved_ = pending; processAlive = false; assert(app->stopped());
         }
         std::cout << "PASS pending live recovery blocks exit; explicit stop persists through hidden/read-failed adoption and restores in reverse\n";
+        {
+            auto app = controller(relocated); const auto originals = bytes;
+            app->poll(); app->toggle(); app.reset(); app = reopenedAt(relocated);
+            unsigned thaws = 0;
+            onThaw = [&] { if (++thaws == 1) bytes.erase(relocated + gowr::player); };
+            app->poll(); onThaw = {};
+            assert(thaws == 1 && app->transaction_ && !app->saved_ && app->requested_ &&
+                   app->state().conn == ConnectionState::Armed && app->state().enabled &&
+                   app->state().hasBackupSnapshot);
+            app->toggle();
+            assert(!app->requested_ && app->transaction_ && std::filesystem::exists(journalPath));
+            seed(relocated + gowr::player, hero.gameObject); app->poll();
+            assert(app->stopped() && !std::filesystem::exists(journalPath)); assertOriginals(originals);
+        }
+        for (const bool stop : {false, true}) {
+            SuspendedReader reader(relocated); reader.instructionPointer(relocated + 0xcac1ab);
+            auto app = controller(relocated, reader.process.dwProcessId); const auto originals = bytes;
+            app->poll(); app->toggle(); const auto record = *app->journal_.load();
+            if (!stop) {
+                const auto& last = record.edits.back(); seed(last.address, last.original.data(), last.original.size());
+            }
+            app.reset(); app = reopenedAt(relocated); app->stopping_ = stop;
+            reader.instructionPointer(relocated + 0xcac1a4);
+            unsigned hits = 0; onFreeze = [&] { ++hits; }; gameWrites = 0; writeAddresses.clear();
+            app->poll();
+            assert(hits == 1 && !frozen && app->transaction_ && !app->saved_ && !app->requested_ &&
+                   gameWrites == 0 && std::filesystem::exists(journalPath) &&
+                   app->state().detailLine == (stop ? L"等待恢复原判定后退出" : L"等待当前命中判定结束"));
+            reader.instructionPointer(relocated + 0xcac1ab); app->poll();
+            assert(hits == 2 && app->stopped() && !std::filesystem::exists(journalPath));
+            const auto touched = record.edits.size() - (stop ? 0 : 1);
+            assert(writeAddresses.size() == touched);
+            for (std::size_t i = 0; i < touched; ++i)
+                assert(writeAddresses[i] == record.edits[touched - 1 - i].address);
+            assertOriginals(originals);
+        }
+        std::cout << "PASS adoption snapshot stays cancellable after thaw read failure; busy adoption freezes only once per poll\n";
 
         // R3: deterministic mismatch on the same five pointers must reach frozen retirement.
         for (const bool stop : {false, true}) {

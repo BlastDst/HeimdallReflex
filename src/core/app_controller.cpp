@@ -147,7 +147,8 @@ void AppController::connection(ConnectionState value) {
         state_.statusHeadline = L"版本不匹配 · 已保护"; state_.detailLine = L"仅支持 GoWR-6685700（详见日志）"; break;
     case ConnectionState::WaitingForHero:
         state_.statusHeadline = L"等待奎托斯载入";
-        state_.detailLine = requested_ ? L"等待奎托斯 · 载入后自动开启" : L"当前非奎托斯或动作表未就绪"; break;
+        state_.detailLine = state_.enabled && requested_ ? L"过场隐藏 · 补丁保持待恢复" :
+            requested_ ? L"等待奎托斯 · 载入后自动开启" : L"当前非奎托斯或动作表未就绪"; break;
     case ConnectionState::AttachedStandby:
         state_.statusHeadline = L"已连接 · 原版判定"; state_.detailLine = L"GoWR-6685700 · F9 开启"; break;
     case ConnectionState::Armed:
@@ -155,6 +156,7 @@ void AppController::connection(ConnectionState value) {
         state_.detailLine = config_.mode == ParryMode::AutoPerfectParry ? L"全自动 · 无需按住 LB/L1" :
             config_.omniDirectional ? L"举盾必完美 · 全向下次举盾生效" : L"举盾必完美 · 按住 LB/L1"; break;
     }
+    if (stopping_ && !stopped()) state_.detailLine = L"等待恢复原判定后退出";
 }
 
 bool AppController::retireUnloadedHero(std::span<const PatchEdit> edits) {
@@ -173,7 +175,7 @@ bool AppController::retireUnloadedHero(std::span<const PatchEdit> edits) {
         ProcessFreeze freeze(memory_->handle());
         if (memory_->alive() && !slots.empty() && !readersIdle(memory_->identity().pid, base_)) {
             freeze.release(); connection(ConnectionState::WaitingForHero);
-            state_.detailLine = L"等待当前命中判定结束"; return false;
+            state_.detailLine = stopping_ ? L"等待恢复原判定后退出" : L"等待当前命中判定结束"; return false;
         }
         const auto restore = [&](const std::vector<PatchEdit>& fields) {
             if (fields.empty() || !memory_->alive()) return;
@@ -209,6 +211,15 @@ bool AppController::recover() {
     }
     if (saved_->imageBase != base_)
         throw std::runtime_error("Recovery image base conflicts with the running game; snapshot retained");
+    if (!stopping_) {
+        bool readFailed = false;
+        const auto current = VersionGuard::findHero(*memory_, base_, &readFailed);
+        if (!readFailed && !current && probeHiddenHero(*memory_, saved_->heroDcb) == HiddenHero::Present) {
+            connection(ConnectionState::WaitingForHero);
+            state_.detailLine = L"过场隐藏 · 待载入后接管恢复";
+            return false;
+        }
+    }
     const auto retire = [&] {
         if (!retireUnloadedHero(saved_->edits)) return false;
         saved_.reset();
@@ -234,7 +245,7 @@ bool AppController::recover() {
             }
         }
     }
-    bool removeRecord = false, unloaded = false, waiting = false;
+    bool removeRecord = false, unloaded = false, waiting = false, hidden = false;
     try {
         memory_->enableWriting();
         ProcessFreeze freeze(memory_->handle());
@@ -245,8 +256,9 @@ bool AppController::recover() {
                 const auto owner = inspectOwner(*memory_, base_, saved_->heroDcb, current);
                 if (!memory_->alive()) return;
                 unloaded = owner == HiddenHero::Unloaded;
-                waiting = owner == HiddenHero::ReadFailed || (!current && !unloaded);
-                if (unloaded || waiting) return;
+                waiting = owner == HiddenHero::ReadFailed;
+                hidden = !current && owner == HiddenHero::Present;
+                if (unloaded || waiting || hidden) return;
                 const auto patch = PatchTransaction::inspectPrefix(*memory_, saved_->edits);
                 if (patch.state == PatchState::Conflict)
                     throw std::runtime_error("Game bytes conflict with recovery.bin; snapshot retained");
@@ -276,13 +288,20 @@ bool AppController::recover() {
     // Filesystem cleanup is outside the process-error catch, even after process exit.
     if (memory_ && !memory_->alive()) { processExited(); return true; }
     if (waiting) { waitForRead(ConnectionState::WaitingForHero); return false; }
+    if (hidden) {
+        connection(ConnectionState::WaitingForHero);
+        if (!stopping_) state_.detailLine = L"过场隐藏 · 待载入后接管恢复";
+        return false;
+    }
     if (unloaded) return retire();
     if (removeRecord) { journal_.remove(); transaction_.reset(); boundHandle_.reset(); }
     saved_.reset();
     if (transaction_ && !requested_) {
         connection(ConnectionState::WaitingForHero);
-        state_.detailLine = L"等待当前命中判定结束";
+        state_.detailLine = stopping_ ? L"等待恢复原判定后退出" : L"等待当前命中判定结束";
+        return false;
     }
+    if (transaction_) connection(ConnectionState::Armed);
     return true;
 }
 
@@ -320,7 +339,7 @@ bool AppController::disable() {
     if (unloaded) return retireUnloadedHero(transaction_->snapshot());
     if (busy) {
         connection(ConnectionState::WaitingForHero);
-        state_.detailLine = L"等待当前命中判定结束";
+        state_.detailLine = stopping_ ? L"等待恢复原判定后退出" : L"等待当前命中判定结束";
         return false;
     }
     journal_.remove();
@@ -338,6 +357,7 @@ bool AppController::enable() {
             memory_->enableWriting();
             const auto current = VersionGuard::findHero(*memory_, base_);
             if (!current || current != hero_ || !VersionGuard::matchesHero(*memory_, *current)) return;
+            if (config_.mode == ParryMode::AutoPerfectParry && !PatchEngine::playerHandle(*memory_, *current)) return;
             if (!unpublishedArena_) unpublishedArena_ = memory_->allocate(PatchEngine::arenaSize);
             const auto arena = unpublishedArena_;
             const auto plan = PatchEngine::prepare(*memory_, base_, *hero_, config_.mode, config_.omniDirectional, arena);
@@ -396,7 +416,7 @@ void AppController::waitForRead(ConnectionState waiting) {
     if (memory_ && !memory_->alive()) { processExited(); return; }
     if (!transaction_) connection(waiting);
     state_.pendingEnable = state_.conn == ConnectionState::WaitingForHero && requested_;
-    state_.detailLine = L"游戏内存暂不可读 · 自动重试";
+    state_.detailLine = stopping_ && !stopped() ? L"等待恢复原判定后退出" : L"游戏内存暂不可读 · 自动重试";
 }
 
 void AppController::poll() {
