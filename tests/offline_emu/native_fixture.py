@@ -44,7 +44,7 @@ class NativeFixture(BlockProbe):
         self.qword(self.event, self.creature)
         self.word(self.event + 0x10, 0x42)
         self.qword(self.event + 0x30, 1)
-        self.dword(self.event + 0x40, 0x10000)
+        self.dword(self.event + 0x40, 0x18000)
         self.qword(self.event + 0x60, 0x11CBBEB9CE82EB8)
         self.qword(self.creature + 8, self.player)
         self.dword(self.player + 0x1E8, 1 << 25)
@@ -81,13 +81,16 @@ class NativeFixture(BlockProbe):
         self.apply_plan(mode, omni)
         self.current_move(0)
 
-    def equip(self, shield, weapon_flags=2):
+    def difficulty(self, difficulty):
+        self.word(self.pe.base + 0x24C4260, difficulty)
+
+    def equip(self, shield, rond_state=1):
         inventory = self.HEAP + 0x14000
-        for index, (item_id, flags) in enumerate(((shield, 2), (0x30A, weapon_flags))):
+        for index, (item_id, state) in enumerate(((shield, 2), (0x30A, rond_state))):
             item = self.HEAP + 0x18000 + index * 0x100
             self.qword(inventory + index * 0x60 + 0x50, item)
             self.dword(item + 0x24, item_id)
-            self.dword(item + 0x2C, flags == 2)
+            self.dword(item + 0x2C, state == 2)
             self.dword(item + 0x30, 1)  # native non-virtual inventory path
 
     def current_move(self, index, elapsed=0.0, duration=24.0):
@@ -101,20 +104,23 @@ class NativeFixture(BlockProbe):
             assert self.emu.mem_read(address, len(after)) == after
             self.emu.mem_write(address, before)
 
+    def read_pointer(self, address):
+        return struct.unpack("<Q", self.emu.mem_read(address, 8))[0]
+
+    def read_list(self, header):
+        children, count = struct.unpack("<QI", self.emu.mem_read(header, 12))
+        return struct.unpack(f"<{count}Q", self.emu.mem_read(children, count * 8))
+
     def held_block_actions(self, start_move=2421):
         # The guard loop inherits its live tActionBlock objects from the raise
         # move. Model those runtime pointers using the original DCB actions.
         def blocks(action):
             kind = self.emu.mem_read(action, 1)[0]
             if kind == 1:
-                children, count = struct.unpack("<QI", self.emu.mem_read(action + 8, 12))
-                pointers = struct.unpack(f"<{count}Q", self.emu.mem_read(children, count * 8))
-                return [b for child in pointers for b in blocks(child)]
+                return [b for child in self.read_list(action + 8) for b in blocks(child)]
             return [action] if kind == 0x21 else []
         header = self.DCB + self.dcb.moves[start_move] + 0x20
-        children, count = struct.unpack("<QI", self.emu.mem_read(header, 12))
-        pointers = struct.unpack(f"<{count}Q", self.emu.mem_read(children, count * 8))
-        actions = [b for a in pointers for b in blocks(a)]
+        actions = [b for action in self.read_list(header) for b in blocks(action)]
         assert 0 < len(actions) <= 16
         for index, action in enumerate(actions):
             self.qword(self.layer + index * 8, action)
@@ -125,10 +131,12 @@ class NativeFixture(BlockProbe):
         fixture_path = directory / "hero-relocated.bin"
         fixture_path.write_bytes(self.dcb.relocate(self.DCB))
         plan_path = directory / "patch-plan.bin"
-        subprocess.run([str(directory / "patch_engine_tests.exe"), str(fixture_path), str(plan_path),
-                        str(mode), str(int(omni))], check=True, capture_output=True, text=True)
+        result = subprocess.run([str(directory / "patch_engine_tests.exe"), str(fixture_path), str(plan_path),
+                                 str(mode), str(int(omni))], capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr or result.stdout
         data = plan_path.read_bytes()
         length, = struct.unpack_from("<I", data)
+        self.arena_end = self.ARENA + length
         self.emu.mem_write(self.ARENA, data[4:4 + length])
         offset = 4 + length
         count, = struct.unpack_from("<I", data, offset)
@@ -144,26 +152,13 @@ class NativeFixture(BlockProbe):
             self.edits.append((address, before, after))
         assert offset == len(data)
 
-    def predicate(self, branch):
-        expression, = struct.unpack("<Q", self.emu.mem_read(branch + 8, 8))
-        return self.call(0xBFE100, self.creature, branch, self.event, expression) & 0xFF
-
-    def global_copies(self):
-        header = self.DCB + self.dcb.ROOT + 0x200
-        globals_, = struct.unpack("<Q", self.emu.mem_read(header, 8))
-        group, = struct.unpack("<Q", self.emu.mem_read(globals_ + 626 * 8, 8))
-        children_header, = struct.unpack("<Q", self.emu.mem_read(group + 0x20, 8))
-        children, count = struct.unpack("<QI", self.emu.mem_read(children_header, 12))
-        return struct.unpack(f"<{count}Q", self.emu.mem_read(children, count * 8))[1:]
-
     def select(self):
         branch = self.call(0xB38690, self.creature, self.event, 2, 0)
         if not branch:
             return None
-        target, = struct.unpack("<Q", self.emu.mem_read(branch, 8))
-        return self.dcb.moves.index(target - self.DCB)
+        return self.dcb.moves.index(self.read_pointer(branch) - self.DCB)
 
-    def hit(self, flags=1, tags=0x10000, side=0x11CBBEB9CE82EB8, red=False):
+    def hit(self, flags=1, part_mask=0x100, side=0x11CBBEB9CE82EB8, red=False):
         hit = self.HEAP + 0x30000
         result = self.HEAP + 0x32000
         params = self.HEAP + 0x34000
@@ -171,12 +166,21 @@ class NativeFixture(BlockProbe):
         self.emu.mem_write(result, bytes(0x40))
         self.qword(hit + 0xC8, self.creature)
         self.qword(hit + 0x80, flags)
-        self.qword(hit + 0x110, tags)
+        self.qword(hit + 0x110, part_mask)
         self.dword(hit + 0x78, 4 if red else 0)
         self.qword(hit + 0x118, params)
         self.qword(hit + 0x100, self.HEAP + 0x35000)
         self.emu.mem_write(hit + 0x108, b"\x0f\xff\xff\xff")
         self.qword(self.HEAP + 0x35008, self.HEAP + 0x36000)
         self.qword(self.HEAP + 0x36030, side)
+        self.qword(self.creature + 0x7688, 0)
         self.call(0xD19B00, hit, result)
         return bool(self.emu.mem_read(result + 0x1C, 1)[0])
+
+    def projectile_block_action(self):
+        # d19b00 supplies the action that 96b470 reads through +0x40.
+        action = self.read_pointer(self.creature + 0x7688)
+        assert self.ARENA <= action and action + 0x48 <= self.arena_end, hex(action)
+        payload = bytes(self.emu.mem_read(action, 0x48))
+        assert payload[0x30:0x48] == bytes(0x18), payload.hex()
+        return action

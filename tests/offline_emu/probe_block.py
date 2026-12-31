@@ -42,18 +42,18 @@ class BlockProbe:
         self.layer = self.HEAP + 0x5000
         self.stack = self.HEAP + 0x6000
         self.hit_flags = self.HEAP + 0x7000
-        self.tags = self.HEAP + 0x7010
+        self.part_mask = self.HEAP + 0x7010
         self.qword(self.player + 8, self.creature)
         self.dword(self.creature + 0x1E8, 1 << 25)
         self.word(self.creature + 0x1DC, 0x1234)
         self.word(self.creature + 0x1DE, 7)
         self.handle = (7 << 18) | (0x1234 << 1) | 1
         self.qword(self.owner + 0x28, self.action)
-        self.qword(self.action + 0x10, 0xFFFFFFFFFFFFFFFF)
+        self.qword(self.action + 0x10, 0x7FFFFFFFFFFFFFFF)
         self.qword(self.action + 0x18, 0x4A0000000)
-        self.qword(self.action + 0x20, 0xFFFFFFFFFFFFFFFF)
+        self.qword(self.action + 0x20, 0x7FFFFFFFFFFFFFFF)
         self.qword(self.hit_flags, 1)
-        self.qword(self.tags, 0x10000)
+        self.qword(self.part_mask, 0x100)  # _PART_BODY
 
     def qword(self, address, value):
         self.emu.mem_write(address, struct.pack("<Q", value))
@@ -83,7 +83,7 @@ class BlockProbe:
         return self.emu.reg_read(UC_X86_REG_RAX)
 
     def block(self, side=0):
-        return self.call(0xC82D80, 0, self.player, self.layer, 0, self.hit_flags, self.tags, side)
+        return self.call(0xC82D80, 0, self.player, self.layer, 0, self.hit_flags, self.part_mask, side)
 
     def layer_chain(self, stacks=1, layers=1):
         self.qword(self.stack, self.layers)
@@ -91,7 +91,7 @@ class BlockProbe:
         self.qword(self.layers + 8, self.layer)
         self.dword(self.layers + 0x48, layers)
         self.dword(self.layer + 0x80, 0)
-        return self.call(0xB3EC30, self.stack, 0, self.player, 1, 0x10000, 0) & 0xFF
+        return self.call(0xB3EC30, self.stack, 0, self.player, 1, 0x100, 0) & 0xFF
 
 
 class Tests(unittest.TestCase):
@@ -142,19 +142,23 @@ class Tests(unittest.TestCase):
         self.assertEqual(p.layer_chain(stacks=0), 0)
         self.assertNotIn(p.pe.base + 0xCAC160, p.calls)
 
-    def test_proposed_block_does_not_require_can_parry_tag(self):
+    def test_native_mask_accepts_body_and_default_parts(self):
         p = self.probe
         p.register()
-        p.qword(p.tags, 2)
-        self.assertEqual(p.block(), p.action)
+        for part in (0x100, 1):
+            with self.subTest(part=hex(part)):
+                p.qword(p.part_mask, part)
+                self.assertEqual(p.block(), p.action)
 
-    def test_restricted_mask_requires_can_parry_tag(self):
+    def test_left_claw_mask_rejects_body_and_default_parts(self):
         p = self.probe
         p.register()
         p.qword(p.action + 0x20, 0x10000)
-        p.qword(p.tags, 2)
-        self.assertEqual(p.block(), 0)
-        p.qword(p.tags, 0x10002)
+        for part in (0x100, 1):
+            with self.subTest(part=hex(part)):
+                p.qword(p.part_mask, part)
+                self.assertEqual(p.block(), 0)
+        p.qword(p.part_mask, 0x10000)  # _PART_LEFT_CLAW
         self.assertEqual(p.block(), p.action)
 
     def test_native_front_side_filter(self):

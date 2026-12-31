@@ -2,6 +2,7 @@
 #include "../../src/core/patch_engine.hpp"
 #include "../../src/core/process_freeze.hpp"
 #include "../../src/core/gowr_offsets.hpp"
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 #include <functional>
@@ -38,6 +39,9 @@ bool frozen;
 bool processAlive = true;
 std::filesystem::path journalPath;
 constexpr Address arena = 0x900000, branch = 0x700000, handleObject = 0x720000;
+constexpr Address reactionGroup = 0x750000, reactionsHeader = 0x760000, reaction = 0x770000;
+constexpr Address guardBranches = 0x840000, reactions = 0x850000;
+constexpr std::array guardMoves{998u, 1002u, 1010u, 2421u, 2424u, 2448u, 2450u, 2460u, 2463u};
 Address slot = gowr::imageBase + gowr::globalBlockSlots;
 constexpr std::uint32_t originalWindow = 0x11223344;
 constexpr HeroState hero{0x100000, 0x110000, 0x120000, 0x130000, 0x140000};
@@ -102,14 +106,18 @@ void fixture(Address base = gowr::imageBase) {
     seed(hero.dcb + gowr::moveList + 8, gowr::moveCount);
     seed<Address>(hero.dcb + gowr::globalBranches, 0x810000);
     seed(hero.dcb + gowr::globalBranches + 8, gowr::globalBranchCount);
+    zero(hero.moves, gowr::moveCount * sizeof(Address));
     for (auto known : gowr::knownMoves) {
         zero(move(known.index), 0x80);
         seed(hero.moves + known.index * 8, move(known.index));
         seed(move(known.index) + 0x68, known.name);
     }
     seed(hero.moves + 1009 * 8, move(1009));
-    seed<Address>(move(2422), 0x800000);
-    seed<std::uint32_t>(move(2422) + 8, 1);
+    for (const auto index : {999u, 1000u, 2422u}) {
+        seed(hero.moves + index * 8, move(index));
+        seed<Address>(move(index), 0x800000);
+        seed<std::uint32_t>(move(index) + 8, 1);
+    }
     seed(0x800000, branch);
     zero(branch, 0x50);
     seed(branch, move(1008));
@@ -122,13 +130,24 @@ void fixture(Address base = gowr::imageBase) {
     seed<Address>(move(2449) + 0x20, 0x820000);
     seed<std::uint32_t>(move(2449) + 0x28, 1);
     seed<Address>(0x820000, 0x740000);
-    for (const auto index : {2421u, 2424u, 2448u, 2450u, 2460u, 2463u}) {
+    for (const auto index : guardMoves) {
         seed(hero.moves + index * 8, move(index));
         const Address list = 0x830000 + index * 8;
         seed(move(index) + 0x20, list);
         seed<std::uint32_t>(move(index) + 0x28, 1);
         seed<Address>(list, 0x740000);
     }
+    seed(hero.moves + 1022 * 8, move(1022));
+    seed(move(1002), guardBranches);
+    seed<std::uint32_t>(move(1002) + 8, 1);
+    seed(guardBranches, reactionGroup);
+    seed<std::uint8_t>(reactionGroup + 0x1c, 14);
+    seed(reactionGroup + 0x20, reactionsHeader);
+    seed(reactionsHeader, reactions);
+    seed<std::uint32_t>(reactionsHeader + 8, 1);
+    seed(reactions, reaction);
+    seed(reaction, move(1022));
+    seed<std::uint16_t>(reaction + 0x42, 0x42);
     for (unsigned i = 0; i < gowr::globalBranchCount; ++i) seed(0x810000 + i * 8, branch);
     seed(hero.creature + 8, handleObject);
     zero(handleObject, 0x200);
@@ -438,6 +457,38 @@ struct AppControllerTests {
         rejects([] { seed<std::uint64_t>(move(1008) + 0x68, 0); });
         std::cout << "PASS production enable rejects occupied slot, stale field, hero, handle and move identity; zero game writes\n";
 
+        for (const auto mode : {ParryMode::AutoPerfectParry, ParryMode::AlwaysPerfectOnBlock}) {
+            for (const bool missing : {false, true}) {
+                auto app = controller(); app->config_.mode = mode;
+                if (missing) seed<std::uint32_t>(move(1002) + 8, 0);
+                else seed(reaction, move(1008));
+                const auto originals = bytes;
+                bool rejected = false;
+                try { PatchEngine::prepare(*app->memory_, gowr::imageBase, hero, mode, true, arena); }
+                catch (const std::runtime_error& error) {
+                    rejected = std::string(error.what()) == "Native BLOCKLIST_BLOCK_REACTIONS group not found";
+                }
+                assert(rejected && bytes == originals && gameWrites == 0 && !std::filesystem::exists(journalPath));
+            }
+        }
+        rejects([] { seed<std::uint32_t>(reactionsHeader + 8, 2); });
+        for (const auto index : guardMoves) {
+            auto app = controller(); app->config_.mode = ParryMode::AlwaysPerfectOnBlock;
+            onFreeze = [=] { seed<std::uint32_t>(move(index) + 0x28, 2); };
+            assert(!app->enable() && gameWrites == 0 && !std::filesystem::exists(journalPath));
+        }
+        for (const bool unload : {false, true}) {
+            auto app = controller(); app->config_.mode = ParryMode::AlwaysPerfectOnBlock;
+            onFreeze = [=] {
+                if (unload) seed<Address>(gowr::imageBase + gowr::player, 0);
+                else seed<std::uint64_t>(move(1008) + 0x68, 0);
+                forbiddenReads[reactionsHeader + 8] = sizeof(std::uint32_t);
+                for (const auto index : guardMoves) forbiddenReads[move(index) + 0x28] = sizeof(std::uint32_t);
+            };
+            assert(!app->enable() && gameWrites == 0 && !std::filesystem::exists(journalPath));
+        }
+        std::cout << "PASS reaction group required; group and nine guard counts rechecked only after confirming hero\n";
+
         const auto rejectsSourceSwap = [&](ParryMode mode, Address field, Address source, std::size_t copiedSize) {
             auto app = controller(); app->config_.mode = mode;
             constexpr Address replacementSource = 0x880000;
@@ -457,6 +508,7 @@ struct AppControllerTests {
         rejectsSourceSwap(ParryMode::AutoPerfectParry, branch + 8, 0x730000, 8);
         rejectsSourceSwap(ParryMode::AutoPerfectParry, hero.dcb + gowr::globalBranches,
                           0x810000, gowr::globalBranchCount * sizeof(Address));
+        rejectsSourceSwap(ParryMode::AlwaysPerfectOnBlock, reactionsHeader, reactions, sizeof(Address));
         rejectsSourceSwap(ParryMode::AlwaysPerfectOnBlock, move(2421) + 0x20, 0x830000 + 2421 * 8, 8);
         std::cout << "PASS production prepare rejects expression, global table and held-action source swaps after copying;\n"
                      "     injected once, replacement source preserved, zero game writes, journal removed after thaw\n";
@@ -732,10 +784,11 @@ struct AppControllerTests {
             for (const auto field : {hero.gameObject + gowr::creature, hero.creature + gowr::moveSystem,
                  Address{0x150000}, hero.moveSystem + gowr::dcbData, hero.dcb + gowr::moveList,
                  hero.dcb + gowr::globalBranches, hero.creature + 8, branch, branch + 8,
-                 move(2422), move(2449) + 0x20, Address{0x800000}, Address{0x820000}}) relocate(field);
+                 move(999), move(1000), move(1002), move(2422), move(2449) + 0x20, Address{0x800000},
+                 Address{0x820000}, guardBranches, reactionGroup + 0x20, reactionsHeader, reactions, reaction}) relocate(field);
             for (const auto known : gowr::knownMoves) relocate(hero.moves + known.index * 8);
-            relocate(hero.moves + 1009 * 8);
-            for (const auto index : {2421u, 2424u, 2448u, 2450u, 2460u, 2463u}) {
+            for (const auto index : {999u, 1000u, 1009u, 1022u}) relocate(hero.moves + index * 8);
+            for (const auto index : guardMoves) {
                 relocate(hero.moves + index * 8); relocate(move(index) + 0x20);
                 relocate(0x830000 + index * 8);
             }
@@ -814,13 +867,20 @@ struct AppControllerTests {
             const auto lines = logLines();
             assert(lines.size() == 1 && lines[0].find("retire_conflict") != std::string::npos);
         }
-        {
+        for (const bool legacyMask : {false, true}) {
             auto app = controller(relocated); app->config_.mode = ParryMode::AlwaysPerfectOnBlock;
-            app->poll(); app->toggle(); const auto record = *app->journal_.load();
-            const auto activation = record.edits.back().address;
+            app->poll(); app->toggle(); auto record = *app->journal_.load();
+            auto& activation = record.edits.back();
+            assert(load<std::uint64_t>(*app->memory_, activation.address) == gowr::blockHitFlags);
+            if (legacyMask) {
+                std::ranges::fill(activation.replacement, std::byte{0xff});
+                seed(activation.address, UINT64_MAX);
+                app->journal_.save(record);
+                app = reopenedAt(relocated);
+            }
             unload(record); app->poll();
-            assert(gameWrites == 1 && writeAddresses == std::vector<Address>{activation} &&
-                   load<std::uint64_t>(*app->memory_, activation) == 0 && !std::filesystem::exists(journalPath));
+            assert(gameWrites == 1 && writeAddresses == std::vector<Address>{activation.address} &&
+                   load<std::uint64_t>(*app->memory_, activation.address) == 0 && !std::filesystem::exists(journalPath));
         }
         {
             auto app = controller(relocated); app->poll(); app->toggle();

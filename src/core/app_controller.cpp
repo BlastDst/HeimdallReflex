@@ -84,9 +84,12 @@ bool inGlobalSlots(Address base, Address address) {
     return address >= first && address < first + gowr::globalBlockSlotCount * 16;
 }
 bool isActivation(Address base, const PatchEdit& edit) {
-    return !inGlobalSlots(base, edit.address) && edit.original.size() == 8 && edit.replacement.size() == 8 &&
-           std::ranges::all_of(edit.original, [](auto b) { return b == std::byte{}; }) &&
-           std::ranges::all_of(edit.replacement, [](auto b) { return b == std::byte{0xff}; });
+    if (inGlobalSlots(base, edit.address) || edit.original.size() != 8 || edit.replacement.size() != 8 ||
+        !std::ranges::all_of(edit.original, [](auto b) { return b == std::byte{}; })) return false;
+    std::uint64_t mask;
+    std::memcpy(&mask, edit.replacement.data(), sizeof(mask));
+    // A recovery record from an earlier build may still own the old mask.
+    return mask == gowr::blockHitFlags || mask == UINT64_MAX;
 }
 
 enum class HiddenHero { Present, Unloaded, ReadFailed };
