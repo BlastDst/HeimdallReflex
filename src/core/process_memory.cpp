@@ -24,7 +24,8 @@ ProcessMemory::~ProcessMemory() { CloseHandle(handle_); }
 void ProcessMemory::enableWriting() {
     if (writable_) return;
     const auto writable = OpenProcess(PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION |
-        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SUSPEND_RESUME | SYNCHRONIZE, FALSE, identity_.pid);
+        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION | PROCESS_SUSPEND_RESUME | SYNCHRONIZE,
+        FALSE, identity_.pid);
     if (!writable) throw win32Error("OpenProcess(write)");
     std::uint64_t created;
     try { created = creationTime(writable); }

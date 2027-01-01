@@ -24,7 +24,7 @@ jobs:
         shell: pwsh
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Zig 0.13.0 (verified SHA-256)
         run: |
@@ -69,7 +69,7 @@ jobs:
           .\tools\package-release.ps1 -Version $version -Zig $env:HEIMDALL_ZIG -OutDir 'build/release'
 
       - name: Upload workflow artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: HeimdallReflex-${{ env.RELEASE_VERSION }}-win-x64
           path: |
