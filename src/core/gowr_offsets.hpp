@@ -19,8 +19,11 @@ inline constexpr std::uint32_t globalBranchCount = 1153;
 inline constexpr Address globalBlockSlots = 0x6099640;
 inline constexpr std::uint32_t globalBlockSlotCount = 32;
 inline constexpr std::uint64_t front = 0x11cbbeb9ce82eb8;
+inline constexpr std::uint64_t blockHitFlags = 0x7fffffffffffffff;
+inline constexpr std::uint64_t blockPartMask = 0x7fffffffffffffff;
 inline constexpr std::uint64_t excludedHitFlags = 0x4a0000000;
-inline constexpr std::uint64_t canParry = 0x10000;
+inline constexpr std::uint32_t fullMoveWindow = 0x3c000000; // half floats [0, 1]
+inline constexpr std::size_t actionBlockSize = 0x48;
 
 struct Anchor { Address rva; std::array<std::uint8_t, 16> bytes; };
 inline constexpr std::array<Anchor, 6> anchors{{
