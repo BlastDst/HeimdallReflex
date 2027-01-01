@@ -1,0 +1,134 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version label for manual dry-run build (e.g. v1.0.0-rc1)'
+        required: false
+        default: 'dev'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    name: Build & Package Windows x64
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Zig 0.13.0 (verified SHA-256)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $zigVersion = '0.13.0'
+          $zigUrl = "https://ziglang.org/download/$zigVersion/zig-windows-x86_64-$zigVersion.zip"
+          $expectedHash = 'd859994725ef9402381e557c60bb57497215682e355204d754ee3df75ee3c158'
+          $zigRoot = Join-Path $env:RUNNER_TEMP 'zig'
+          $zigZip = Join-Path $env:RUNNER_TEMP "zig-$zigVersion.zip"
+
+          Invoke-WebRequest -Uri $zigUrl -OutFile $zigZip
+          $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zigZip).Hash.ToLowerInvariant()
+          if ($actualHash -ne $expectedHash) {
+            throw "Zig SHA-256 mismatch: expected $expectedHash, got $actualHash"
+          }
+          Expand-Archive -LiteralPath $zigZip -DestinationPath $zigRoot -Force
+          $zigExe = Get-ChildItem -LiteralPath $zigRoot -Recurse -Filter 'zig.exe' | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $zigExe) {
+            throw 'zig.exe not found after extraction.'
+          }
+          & $zigExe version
+          "HEIMDALL_ZIG=$zigExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Run C++ test suite
+        run: |
+          .\tests\run-cpp.ps1 -Zig $env:HEIMDALL_ZIG
+
+      - name: Package release archive
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $env:GITHUB_REF_NAME
+          } elseif ($env:INPUT_VERSION) {
+            $env:INPUT_VERSION
+          } else {
+            'dev'
+          }
+          "RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          .\tools\package-release.ps1 -Version $version -Zig $env:HEIMDALL_ZIG -OutDir 'build/release'
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HeimdallReflex-${{ env.RELEASE_VERSION }}-win-x64
+          path: |
+            build/release/HeimdallReflex-${{ env.RELEASE_VERSION }}-win-x64.zip
+            build/release/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:RELEASE_VERSION
+          $zipName = "HeimdallReflex-$tag-win-x64.zip"
+          $zipPath = "build/release/$zipName"
+          $sumsPath = 'build/release/SHA256SUMS.txt'
+          $sums = (Get-Content -LiteralPath $sumsPath -Raw).Trim()
+          $notesPath = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+
+          $lines = @(
+            "## HeimdallReflex $tag"
+            ''
+            '《战神：诸神黄昏》（目标版本 `GoWR-6685700-Mon Jun 23 12:34:50 2025`）Windows 10 (1809+ / 19045) 与 Windows 11 x64 原生便携托盘弹反工具。'
+            ''
+            '### 快速使用'
+            "1. 下载并解压 ``$zipName``。"
+            '2. 运行 `HeimdallReflex.exe`，自行启动游戏并载入奎托斯（仅修改运行中进程内存，不改游戏文件或存档）。'
+            '3. 单击托盘打开浮窗，双击托盘或按 `F9` 切换总开关；右键菜单可切换模式、360° 全向招架与「退出并恢复」。'
+            ''
+            '### 核心特性'
+            '- **双模式 + 360° 全向**：支持「全自动完美弹反」与「举盾必完美弹反」（覆盖抬盾起手与持续举盾循环），以及前向 / 360° 全向切换。'
+            '- **五盾与斯巴达圆盾原生路由**：无畏盾（2431/2433）、守护者盾与斯巴达圆盾（1008/1042）、星辰盾（2456）、猛攻盾（1008）、石墙盾（保留原版吸收机制；全自动模式下如需石墙盾完全保持原版手动格挡，请切至举盾模式或关闭总开关）。'
+            '- **ASLR、切图重挂与强杀恢复**：支持 Windows ASLR 动态基址、标题进档/读档/切图自动安全退场与重挂、以及强杀后同目录重开接管与还原（Win11 状态对象 / Win10 `NtSuspendProcess` 双路径）。'
+            ''
+            '### SHA-256 校验'
+            '```text'
+            $sums
+            '```'
+            ''
+            '### 许可证'
+            '本项目采用 **MIT + No Capture License (`MITNC-1.1`)**，详见压缩包内 `LICENSE` 文件及 [the-shop/mitnc](https://github.com/the-shop/mitnc)。'
+          )
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText($notesPath, (($lines -join "`n") + "`n"), $utf8NoBom)
+
+          $PSNativeCommandUseErrorActionPreference = $false
+          $exists = $false
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            $exists = $true
+          }
+
+          if ($exists) {
+            gh release upload $tag $zipPath $sumsPath --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed ($LASTEXITCODE)." }
+            gh release edit $tag --title "HeimdallReflex $tag" --notes-file $notesPath
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed ($LASTEXITCODE)." }
+          } else {
+            gh release create $tag $zipPath $sumsPath --title "HeimdallReflex $tag" --notes-file $notesPath --verify-tag
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)." }
+          }
